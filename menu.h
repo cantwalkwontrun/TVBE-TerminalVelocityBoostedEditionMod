@@ -1,0 +1,467 @@
+// Steam 12219262. The original menu renderer owns font, cursor, input and hit testing.
+// Render at most seven items at the 320x200 menu resolution.
+namespace menu {
+enum Page {
+    Native,
+    Detail,
+    Custom,
+    Controller,
+    Axes,
+    Invert,
+    Buttons,
+    MoreButtons,
+    Backups,
+    ConfirmSlot,
+    ConfirmReset
+};
+static Page page;
+static int owner, slot, which;
+static string status;
+static vector<int> devices;
+static string dims(Output o) { return to_string(o.width) + " x " + to_string(o.height); }
+static string on(bool v) { return v ? "On" : "Off"; }
+static int wrap(int n, int count) { return (n + count) % count; }
+static void go(Page p, int row = 0) {
+    page = p;
+    game(0xc57248) = row;
+    status.clear();
+}
+static void scan() {
+    lock_guard<mutex> guard(deviceLock);
+    reconnect();
+    devices = {-1};
+    for (int i = 0; i < 20; i++) {
+        Pad p;
+        if (query(i, p) || i == selectedDevice)
+            devices.push_back(i);
+    }
+    loadSelected();
+}
+static void backups() {
+    lock_guard<mutex> guard(backupLock);
+    indexHistory();
+    slots = history[slot];
+    which = 0;
+}
+static string binding(int n, int backend) {
+    static const char *b[] = {"Off", "A",  "B",  "X",    "Y",    "LB",    "RB", "Select", "Start",
+                              "LS",  "RS", "Up", "Down", "Left", "Right", "LT", "RT"};
+    if (!n || backend < 4)
+        return b[n];
+    return n >= 33 ? b[n - 22] : "Button " + to_string(n);
+}
+static void draw() {
+    int id = game(0xc57240), &sel = game(0xc57248);
+    auto key = (unsigned char *)game(0xc34024);
+#ifdef TVBE_TEST
+    auto native = []() {};
+#else
+    auto native = reinterpret_cast<void(__cdecl *)()>(0x42a3d0);
+#endif
+    if (!key || game(0xc57244) != 6 || id < 2 || id > 5) {
+        native();
+        return;
+    }
+    if (owner != id) {
+        if (id == 4 && !exclusiveSession) {
+            Primary updated;
+            updated.detect();
+            if (primaryAdapter(updated) >= 0)
+                primary = move(updated);
+        }
+        owner = id;
+        page = Native;
+        status.clear();
+    }
+    bool online;
+    Mapping m;
+    int device, kind = -1;
+    wstring identity;
+    {
+        lock_guard<mutex> guard(deviceLock);
+        online = connectedLast;
+        m = padCfg;
+        device = selectedDevice;
+        identity = activeSection;
+    }
+    Preferences cfg = ::cfg;
+    if (id == 4)
+        cfg.validateDisplay();
+    bool switching = false;
+    static string rows[7], title;
+    title = (char *)game(0xc57200);
+    for (int i = 0; i < 6; i++)
+        rows[i] = (char *)game(0xc57204 + 4 * i);
+    int count = 7;
+    static const char *modes[] = {"Windowed", "Fullscreen", "Borderless"};
+    static const char *labels[] = {"Turn", "Pitch", "Roll", "Throttle"};
+    static const char *actions[] = {"Fire", "Weapon", "Next weapon", "Speed up", "Slow down",
+                                    "View", "Radar",  "Pause",       "Confirm",  "Back"};
+    static const char *sticks[] = {"Off", "Left X", "Left Y", "Right X", "Right Y", "LT", "RT"};
+    static const char *joy[] = {"Off", "X", "Y", "Z", "R", "U", "V"};
+    static const char *inv[] = {"Invert X", "Invert Y", "Invert roll", "Invert speed"};
+    auto output = primary.size;
+
+    if (page == Native) {
+        switch (id) {
+        case 2:
+            rows[6] = "Saves and Backups";
+            break;
+        case 3:
+            rows[6] = "Front mix : " + on(cfg.stereo);
+            break;
+        case 4:
+            rows[0] = string("Mode : ") + modes[cfg.mode];
+            rows[1] = "Size : " + dims(cfg.resolution);
+            rows[2] = "FPS limit : " + to_string(cfg.limit);
+            rows[4] = game(0xc340b0) ? "Render : SVGA" : "Render : VGA";
+            rows[6] = "More Graphics";
+            break;
+        case 5:
+            count = 6;
+            if (cfg.pad) {
+                rows[0] = "Control : Gamepad";
+                rows[1] = "Invert Y : " + on(m.invert[1]);
+            }
+            rows[3] = "Customize Gamepad";
+            break;
+        }
+    } else if (page == Detail) {
+        title = "Graphics Options";
+        rows[3] = dims(output) + "  " + to_string(primary.hz) + " Hz";
+        rows[4] = "Custom Window Size";
+        rows[5] = "Display Defaults";
+        rows[6] = "Back";
+    } else if (page == Custom) {
+        title = "Window Size";
+        count = 4;
+        rows[0] = "Width : " + to_string(cfg.resolution.width);
+        rows[1] = "Height : " + to_string(cfg.resolution.height);
+        rows[2] = "Desktop Size";
+        rows[3] = "Back";
+    } else if (page == Controller) {
+        title = "Control Options";
+        rows[0] = "Device : " + (device < 0   ? string("Auto")
+                                 : device < 4 ? "XInput " + to_string(device + 1)
+                                              : "Joy " + to_string(device - 3));
+        rows[1] = online ? "Rescan : Online" : "Rescan : Offline";
+        rows[2] = "Dead zone : " + to_string(m.dz) + "%";
+        rows[3] = "Gain : " + to_string(m.gain) + "%";
+        rows[4] = "Flight Axes";
+        rows[5] = "Button Mapping";
+        rows[6] = "Pad Defaults";
+    } else if (page == Axes) {
+        title = "Flight Axes";
+        count = 6;
+        for (int i = 0; i < 4; i++)
+            rows[i] = string(labels[i]) + " : " + (m.device >= 4 ? joy : sticks)[m.axes[i]];
+        rows[4] = "Invert Axes";
+        rows[5] = "Back";
+    } else if (page == Invert) {
+        title = "Invert Axes";
+        count = 5;
+        for (int i = 0; i < 4; i++)
+            rows[i] = string(inv[i]) + " : " + on(m.invert[i]);
+        rows[4] = "Back";
+    } else if (page == Buttons || page == MoreButtons) {
+        title = "Button Mapping";
+        count = 6;
+        for (int i = 0; i < 5; i++) {
+            int n = i + (page == Buttons ? 0 : 5);
+            rows[i] = string(actions[n]) + " : " + binding(m.btn[n], m.device);
+        }
+        rows[5] = page == Buttons ? "More Buttons" : "Back";
+    } else if (page == Backups) {
+        title = (backupError || settingsError) ? "Backup error" : "Saves and Backups";
+        count = 7;
+        rows[0] = slot ? "Slot : " + to_string(slot) : "Slot 0 : Auto";
+        rows[1] = slots.empty() ? "No backups"
+                                : to_string(which + 1) + "  " +
+                                      slots[which].parent_path().filename().string().substr(5, 14);
+        rows[2] = "Restore Slot";
+        rows[3] = "Back Up Now";
+        rows[4] = "Restore Settings";
+        rows[5] = rolling ? "New autos : Keep 30" : "New autos : Keep all";
+        rows[6] = "Back";
+    } else {
+        title = page == ConfirmSlot ? (legacy(slots.at(which)) ? "Legacy save?" : "Replace Save?")
+                                    : "Reset on launch?";
+        count = 2;
+        rows[0] = "Cancel";
+        rows[1] = "Confirm";
+    }
+    if (!status.empty())
+        title = status;
+    game(0xc57200) = int(title.c_str());
+    game(0xc57244) = count;
+    for (int i = 0; i < count; i++)
+        game(0xc57204 + 4 * i) = int(rows[i].c_str());
+    if (sel < 0 || sel >= count)
+        sel = 0;
+    native();
+    if (key[1]) {
+        if (page == Native) {
+            status.clear();
+            return;
+        }
+        key[1] = 0;
+        if (page == Invert)
+            go(Axes, 4);
+        else if (page == MoreButtons)
+            go(Buttons, 5);
+        else if (page == Axes || page == Buttons)
+            go(Controller, page == Axes ? 4 : 5);
+        else if (page == Custom)
+            go(Detail, 4);
+        else if (page == ConfirmSlot || page == ConfirmReset)
+            go(Backups);
+        else
+            go(Native, id == 5 ? 3 : 6);
+        return;
+    }
+    bool enter = key[0x1c] != 0;
+    int d = key[0x4b] ? -1 : key[0x4d] || enter ? 1 : 0;
+    if (!d)
+        return;
+    if ((page == Native &&
+         ((id == 4 && sel >= 3 && sel <= 5) ||
+          (id != 4 && sel < 6 && !(id == 5 && (sel == 0 || sel == 3 || (sel == 1 && cfg.pad)))))) ||
+        (page == Detail && sel < 3))
+        return;
+    key[0x1c] = key[0x39] = key[0x4b] = key[0x4d] = 0;
+    status.clear();
+    bool mapping = false;
+    if (page == Native) {
+        if (id == 2) {
+            backups();
+            go(Backups);
+            return;
+        }
+        if (id == 3) {
+            cfg.stereo = !cfg.stereo;
+            status = "Restart to apply";
+        }
+        if (id == 4) {
+            if (sel == 6) {
+                go(Detail);
+                return;
+            }
+            if (sel == 0) {
+                cfg.mode = wrap(cfg.mode + d, 3);
+                if (cfg.mode == 1 && primary.exclusive.empty())
+                    cfg.mode = wrap(cfg.mode + d, 3);
+                if (cfg.mode == 2)
+                    cfg.resolution = output;
+                if (cfg.mode == 1 && !primary.index(cfg.resolution, true))
+                    cfg.resolution = primary.exclusive.front();
+            } else if (sel == 1) {
+                if (cfg.mode == 2)
+                    cfg.mode = 0;
+                const auto &sizes = cfg.mode == 1 ? primary.exclusive : primary.modes;
+                int n = primary.index(cfg.resolution, cfg.mode == 1);
+                int next = n ? n - 1 + d : (d > 0 ? 0 : -1);
+                cfg.resolution = sizes[wrap(next, int(sizes.size()))];
+            } else if (sel == 2) {
+                cfg.limit += d * (enter ? 5 : 1);
+                if (cfg.limit > 240)
+                    cfg.limit = 30;
+                if (cfg.limit < 30)
+                    cfg.limit = 240;
+            }
+            if (sel != 2)
+                status = "Restart to apply";
+        }
+        if (id == 5) {
+            if (sel == 3) {
+                scan();
+                go(Controller);
+                return;
+            }
+            if (sel == 1) {
+                m.invert[1] ^= 1;
+                mapping = true;
+            } else {
+                kind = cfg.pad ? 3 : game(0xc340fc) ? 1 : game(0xc34048) ? 2 : 0;
+                kind = wrap(kind + d, 4);
+                cfg.pad = kind == 3;
+            }
+        }
+    } else if (page == Detail) {
+        if (sel == 6) {
+            go(Native, 6);
+            return;
+        }
+        if (sel == 4) {
+            go(Custom);
+            return;
+        }
+        if (sel == 3) {
+            cfg.limit = clamp(primary.hz, 30, 240);
+            if (cfg.mode == 1 && !primary.index(output, true))
+                cfg.mode = 2;
+            cfg.resolution = output;
+        }
+        if (sel == 5) {
+            cfg.mode = 2;
+            cfg.limit = clamp(primary.hz, 30, 240);
+            cfg.resolution = output;
+        }
+        status = "Restart to apply";
+    } else if (page == Custom) {
+        if (sel == 3) {
+            go(Detail, 4);
+            return;
+        }
+        cfg.mode = 0;
+        if (sel == 2)
+            cfg.resolution = output;
+        else {
+            // An exclusive mode can exceed the desktop in both dimensions.
+            auto adjust = [&](int value, int low, int high, bool selected) {
+                low = min(low, high);
+                value = clamp(value, low, high);
+                return selected ? clamp(value + d * (enter ? 10 : 1), low, high) : value;
+            };
+            cfg.resolution.width = adjust(cfg.resolution.width, 640, output.width, sel == 0);
+            cfg.resolution.height = adjust(cfg.resolution.height, 360, output.height, sel == 1);
+        }
+        status = "Restart to apply";
+    } else if (page == Controller) {
+        if (sel == 1) {
+            scan();
+            status = "Scan complete";
+            return;
+        }
+        if (sel == 4 || sel == 5) {
+            go(sel == 4 ? Axes : Buttons);
+            return;
+        }
+        if (sel == 0) {
+            if (devices.empty())
+                return;
+            int i = int(find(devices.begin(), devices.end(), device) - devices.begin());
+            device = devices[wrap(i + d, int(devices.size()))];
+            switching = true;
+        }
+        if (sel == 2)
+            m.dz = wrap(m.dz + d, 46);
+        if (sel == 3)
+            m.gain = 25 + 5 * wrap((m.gain - 25) / 5 + d, 36);
+        if (sel == 6) {
+            lock_guard<mutex> guard(deviceLock);
+            m = defaults(m.device);
+        }
+        mapping = !switching;
+    } else if (page == Axes || page == Invert) {
+        if (sel == 4 && page == Axes) {
+            go(Invert);
+            return;
+        }
+        if (sel >= 4) {
+            if (page == Axes)
+                go(Controller, 4);
+            else
+                go(Axes, 4);
+            return;
+        }
+        if (page == Axes)
+            m.cycleAxis(sel, d);
+        else
+            m.invert[sel] ^= 1;
+        mapping = true;
+    } else if (page == Buttons || page == MoreButtons) {
+        if (sel == 5) {
+            if (page == Buttons)
+                go(MoreButtons);
+            else
+                go(Buttons, 5);
+            return;
+        }
+        int n = sel + (page == Buttons ? 0 : 5);
+        nextButton(m, n, d);
+        mapping = true;
+    } else if (page == Backups) {
+        if (sel == 0) {
+            slot = wrap(slot + d, 8);
+            backups();
+        }
+        if (sel == 1 && !slots.empty())
+            which = wrap(which + d, int(slots.size()));
+        if (sel == 2 && !slots.empty())
+            go(ConfirmSlot);
+        if (sel == 3 && enter) {
+            unsigned skipped = snapshot();
+            backups();
+            status = (skipped & settingsSkipped) ? "Skip config " : skipped ? "Skipped " : "Backup current";
+            for (int j = 0; j < 8; j++)
+                if (skipped & (1u << j))
+                    status += to_string(j) + " ";
+        }
+        if (sel == 4)
+            go(ConfirmReset);
+        if (sel == 5 && enter) {
+            bool next = !rolling;
+            setpref(L"Rolling", next);
+            rolling = next;
+        }
+        if (sel == 6)
+            go(Native, 6);
+        return;
+    } else {
+        if (!enter)
+            return;
+        if (!sel)
+            go(Backups);
+        else if (page == ConfirmSlot) {
+            auto src = slots.at(which);
+            bool recovered = restoreSlot(src);
+            backups();
+            go(Backups);
+            status = recovered ? "Old slot isolated" : "Slot restored";
+        } else {
+            setpref(L"Restore", 1);
+            go(Backups);
+            status = "Reset on restart";
+        }
+        return;
+    }
+    Update u;
+    if (mapping) {
+        lock_guard<mutex> guard(deviceLock);
+        if (identity != activeSection ||
+            (m.device >= 4 && (!connectedLast || section(m.device) != identity))) {
+            status = "Reconnect gamepad";
+            return;
+        }
+        profile(m, m.device, true, &u);
+    }
+    if (switching)
+        u.set(L"Device", device + 1);
+    bool displayEdit = id == 4 && !(page == Native && sel == 2);
+    cfg.persist(u, displayEdit);
+    u.commit();
+    ::cfg = cfg;
+    if (kind != -1) {
+        game(0xc340fc) = kind == 1;
+        game(0xc34048) = kind == 2 ? 2 : 0;
+    }
+    {
+        lock_guard<mutex> guard(deviceLock);
+        if (switching) {
+            selectedDevice = device;
+            reconnect();
+            loadSelected();
+        } else if (mapping && identity == activeSection)
+            padCfg = m;
+        activate(cfg);
+    }
+}
+static void __cdecl render() {
+    try {
+
+        draw();
+    } catch (...) {
+        status = "File error";
+    }
+}
+} // namespace menu

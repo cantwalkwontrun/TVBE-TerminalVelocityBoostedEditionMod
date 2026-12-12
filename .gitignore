@@ -1,0 +1,12 @@
+*.dll
+*.obj
+*.lib
+*.pdb
+*.exp
+*.exe
+*.ilk
+*.ini
+*.dat
+.vs/
+Backups/
+Quarantine/

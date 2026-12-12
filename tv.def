@@ -1,0 +1,8 @@
+LIBRARY XINPUT1_3
+EXPORTS
+ XInputGetState=_TVState@8 @2
+ XInputSetState=_TVSet@8 @3
+ XInputGetCapabilities=_TVCaps@12 @4
+ XInputEnable=_TVEnable@4 @5
+ XInputGetBatteryInformation=_TVBattery@12 @7
+ XInputGetKeystroke=_TVKey@12 @8
