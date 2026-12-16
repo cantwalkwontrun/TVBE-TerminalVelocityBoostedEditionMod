@@ -51,10 +51,16 @@ struct Primary {
         return i == modes.end() ? 0 : 1 + int(i - modes.begin());
     }
 } primary;
+static constexpr array<int, 6> mixRates{8287, 11025, 16537, 22050, 44100, 48000};
+static int rateIndex(int rate) {
+    auto pos = find(mixRates.begin(), mixRates.end(), rate);
+    return pos == mixRates.end() ? int(mixRates.size()) - 1 : int(pos - mixRates.begin());
+}
 struct Preferences {
     int mode, limit;
     Output resolution;
-    bool pad, stereo;
+    bool pad;
+    int playback, rate;
     static Preferences load() {
         Output desktop = primary.size;
         int limit = clamp(primary.hz, 30, 240);
@@ -63,7 +69,8 @@ struct Preferences {
                              clamp(pref(L"FPS", limit), 30, 240),
                              {pref(L"Width", desktop.width), pref(L"Height", desktop.height)},
                              bool(pref(L"Stick", 1)),
-                             bool(pref(L"Stereo", 0))};
+                             clamp(pref(L"Playback", pref(L"Stereo", 0) ? 1 : 2), 0, 2),
+                             mixRates[rateIndex(pref(L"MixRate", 48000))]};
         settings.validateDisplay();
         return settings;
     }
@@ -87,7 +94,9 @@ struct Preferences {
         }
         u.set(L"FPS", limit);
         u.set(L"Stick", pad);
-        u.set(L"Stereo", stereo);
+        u.set(L"Playback", playback);
+        u.set(L"MixRate", rate);
+        u.set(L"Stereo", playback == 1);
     }
 };
 static Preferences cfg;

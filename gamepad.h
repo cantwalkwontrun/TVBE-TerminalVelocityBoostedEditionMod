@@ -1,4 +1,11 @@
+struct ControllerCaps {
+    int axes{}, buttons{};
+    bool pov{};
+    unsigned vendor{}, product{};
+    bool operator==(const ControllerCaps &) const = default;
+};
 struct Mapping {
+    ControllerCaps hardware{};
     int buttonCount = 16;
     bool pov = false;
     unsigned availableAxes = 0x7e;
@@ -16,6 +23,7 @@ struct Mapping {
     int btn[10] = {16, 3, 6, 1, 2, 4, 7, 8, 1, 2};
 };
 struct Pad {
+    ControllerCaps hardware{};
     bool connected = false;
     int id = -1;
     int axis[6] = {};
@@ -29,7 +37,9 @@ static int selectedDevice = -1;
 static wstring activeSection;
 
 static int autoSlot = -1;
-static ULONGLONG retry;
+static ULONGLONG retry, checkXboxAt;
+static int backupSlot = -1, lastXbox = -1;
+static Mapping backupMapping;
 static Pad fromXbox(int id, const XINPUT_GAMEPAD &g) {
     Pad p;
     p.connected = true;
@@ -49,70 +59,150 @@ static Pad fromXbox(int id, const XINPUT_GAMEPAD &g) {
         p.buttons |= 1ull << 15;
     return p;
 }
-static JOYCAPSW caps[16]{};
-static bool query(int id, Pad &p) {
-    if (id < 0 || id >= 20)
-        return false;
-    if (id < 4) {
-        XINPUT_STATE s{};
-        if (XInputGetState(id, &s))
-            return false;
-        p = fromXbox(id, s.Gamepad);
-        return true;
-    }
-    int n = id - 4;
-    JOYINFOEX j{};
-    j.dwSize = sizeof(j);
-    j.dwFlags = JOY_RETURNALL;
-    if (joyGetPosEx(n, &j) != JOYERR_NOERROR) {
-        caps[n] = {};
-        return false;
-    }
-    auto &c = caps[n];
-    if (!c.wNumAxes && joyGetDevCapsW(n, &c, sizeof(c)) != JOYERR_NOERROR)
-        return false;
-    p = Pad{};
+// Use Windows.Gaming.Input for non-XInput devices. Legacy WinMM probing
+// entered DirectInput HID enumeration on the Steam game thread and crashed.
+namespace wgi = winrt::Windows::Gaming::Input;
+using Switch = wgi::GameControllerSwitchPosition;
+static ControllerCaps caps[16]{};
+static Pad rawPad(int id, winrt::array_view<const bool> buttons, Switch hat,
+                  winrt::array_view<const double> axes) {
+    Pad p{};
     p.id = id;
     p.connected = true;
-    p.buttons = j.dwButtons;
-    DWORD pos[] = {j.dwXpos, j.dwYpos, j.dwZpos, j.dwRpos, j.dwUpos, j.dwVpos};
-    UINT lo[] = {c.wXmin, c.wYmin, c.wZmin, c.wRmin, c.wUmin, c.wVmin};
-    UINT hi[] = {c.wXmax, c.wYmax, c.wZmax, c.wRmax, c.wUmax, c.wVmax};
-    const unsigned available[] = {0, 0, JOYCAPS_HASZ, JOYCAPS_HASR, JOYCAPS_HASU, JOYCAPS_HASV};
-    for (int i = 0; i < 6; i++)
-        if (hi[i] > lo[i] && (!available[i] || (c.wCaps & available[i]))) {
-            int raw = int((int64_t(pos[i]) - lo[i]) * 65535 / (hi[i] - lo[i]) - 32768);
-            p.axis[i] = clamp((i == 1 || i == 3) ? -raw : raw, -32767, 32767);
-        }
-    if ((c.wCaps & JOYCAPS_HASPOV) && j.dwPOV < 36000) {
-        unsigned k = (j.dwPOV + 2250) / 4500 % 8;
-        if (k == 7 || k <= 1)
-            p.buttons |= 1ull << 32;
-        if (k >= 3 && k <= 5)
-            p.buttons |= 1ull << 33;
-        if (k >= 5 && k <= 7)
-            p.buttons |= 1ull << 34;
-        if (k >= 1 && k <= 3)
-            p.buttons |= 1ull << 35;
+    for (unsigned i = 0; i < min(32u, buttons.size()); ++i)
+        if (buttons[i])
+            p.buttons |= 1ull << i;
+    for (unsigned i = 0; i < min(6u, axes.size()); ++i) {
+        double value = isfinite(axes[i]) ? clamp(axes[i], 0.0, 1.0) : 0.5;
+        int signedValue = int(round((value * 2 - 1) * 32767));
+        p.axis[i] = (i == 1 || i == 3) ? -signedValue : signedValue;
     }
-    return true;
+    int h = int(hat);
+    if (h >= 1 && h <= 8) {
+        if (h == 8 || h <= 2) p.buttons |= 1ull << 32;
+        if (h >= 4 && h <= 6) p.buttons |= 1ull << 33;
+        if (h >= 6 && h <= 8) p.buttons |= 1ull << 34;
+        if (h >= 2 && h <= 4) p.buttons |= 1ull << 35;
+    }
+    return p;
+}
+#ifdef TVBE_TEST
+static bool (*mockPoll)(int, Pad &) = nullptr;
+#endif
+struct DevicePoll {
+    // One device list per poll. Do not keep WinRT objects across game threads.
+    winrt::Windows::Foundation::Collections::IVectorView<wgi::RawGameController> list{nullptr};
+    bool attempted = false;
+    unsigned indices[16]{}, count = 0;
+    void enumerate() {
+        attempted = true;
+        list = wgi::RawGameController::RawGameControllers();
+        unsigned pads[16]{}, padCount = 0;
+        // Windows also exposes XInput pads in this list. Give flight sticks
+        // stable priority and avoid taking over a pad with a raw axis map.
+        const unsigned total = list.Size();
+        for (unsigned i = 0; i < total && count < 16; ++i) {
+            if (wgi::Gamepad::FromGameController(list.GetAt(i))) {
+                if (padCount < 16)
+                    pads[padCount++] = i;
+            } else
+                indices[count++] = i;
+        }
+        if (!padCount)
+            return;
+        XINPUT_STATE state{};
+        for (DWORD i = 0; i < 4; ++i)
+            if (XInputGetState(i, &state) == ERROR_SUCCESS)
+                return;
+        for (unsigned i = 0; i < padCount && count < 16; ++i)
+            indices[count++] = pads[i];
+    }
+    bool read(int id, Pad &p) {
+        if (id < 0 || id >= 20)
+            return false;
+#ifdef TVBE_TEST
+        if (mockPoll)
+            return mockPoll(id, p);
+#endif
+        if (id < 4) {
+            XINPUT_STATE s{};
+            if (XInputGetState(id, &s))
+                return false;
+            p = fromXbox(id, s.Gamepad);
+            return true;
+        }
+        unsigned n = unsigned(id - 4);
+        caps[n] = {};
+        try {
+            if (!attempted)
+                enumerate();
+            if (!list || n >= count)
+                return false;
+            auto device = list.GetAt(indices[n]);
+            int a = device.AxisCount(), b = device.ButtonCount(), h = device.SwitchCount();
+            if (a < 0 || a > 128 || b < 0 || b > 512 || h < 0 || h > 64 || !(a || b || h))
+                return false;
+            bool buttons[512]{};
+            Switch hats[64]{};
+            double axes[128]{};
+            device.GetCurrentReading(winrt::array_view<bool>(buttons, buttons + b), {hats, hats + h}, {axes, axes + a});
+            caps[n] = {a, b, h > 0, device.HardwareVendorId(), device.HardwareProductId()};
+            p = rawPad(id, winrt::array_view<bool>(buttons, buttons + b), hats[0], {axes, axes + a});
+            p.hardware = caps[n];
+            return true;
+        } catch (const winrt::hresult_error &) {
+            // Unavailable API, inaccessible device or unplug during enumeration.
+            return false;
+        }
+    }
+};
+// A joystick can be selected while offline. Keep a separate gamepad route
+// so the user can still navigate, and resume flight if the stick drops out.
+static Pad backupGamepad() {
+    DevicePoll poll;
+    Pad pad;
+    if (backupSlot >= 0 && poll.read(backupSlot, pad))
+        return pad;
+    backupSlot = -1;
+    if (GetTickCount64() < checkXboxAt)
+        return {};
+    checkXboxAt = GetTickCount64() + 500;
+    for (int n = -1; n < 4; ++n) {
+        int id = n < 0 ? lastXbox : n;
+        if (id < 0 || (n >= 0 && id == lastXbox))
+            continue;
+        if (poll.read(id, pad)) {
+            backupSlot = id;
+            return pad;
+        }
+    }
+    return {};
 }
 static Pad sample(int selected) {
+    DevicePoll poll;
     Pad p;
     if (selected >= 0) {
         if (GetTickCount64() < retry)
             return p;
-        if (!query(selected, p))
+        if (!poll.read(selected, p))
             retry = GetTickCount64() + 300;
         return p;
     }
-    if (autoSlot >= 0 && query(autoSlot, p))
+    if (autoSlot >= 4 && GetTickCount64() >= checkXboxAt) {
+        checkXboxAt = GetTickCount64() + 500;
+        for (int id = 0; id < 4; ++id)
+            if (poll.read(id, p)) {
+                autoSlot = id;
+                return p;
+            }
+    }
+    if (autoSlot >= 0 && poll.read(autoSlot, p))
         return p;
     autoSlot = -1;
     if (GetTickCount64() < retry)
         return p;
     for (int id = 0; id < 20; id++)
-        if (query(id, p)) {
+        if (poll.read(id, p)) {
             autoSlot = id;
             return p;
         }
@@ -152,16 +242,15 @@ static bool allowedButton(const Mapping &m, int action, int b) {
 static void normalizeMapping(Mapping &m) {
     if (m.device >= 4) {
         auto &c = caps[m.device - 4];
+        m.hardware = c;
         m.availableAxes = 0;
-        const UINT flags[] = {0, 0, JOYCAPS_HASZ, JOYCAPS_HASR, JOYCAPS_HASU, JOYCAPS_HASV};
-        for (int i = 0; i < 6; i++)
-            if (i < 2 ? i < int(c.wNumAxes) : (c.wCaps & flags[i]) != 0)
-                m.availableAxes |= 1u << (i + 1);
+        for (int i = 0; i < min(6, c.axes); i++)
+            m.availableAxes |= 1u << (i + 1);
         for (auto &a : m.axes)
             if (!m.supports(a))
                 a = 0;
-        m.buttonCount = min(32, int(c.wNumButtons));
-        m.pov = (c.wCaps & JOYCAPS_HASPOV) != 0;
+        m.buttonCount = min(32, int(c.buttons));
+        m.pov = c.pov;
     }
     for (int n = 0; n < 8; n++)
         if (!allowedButton(m, n, m.btn[n]))
@@ -202,10 +291,10 @@ static Mapping defaults(int id) {
     return m;
 }
 static wstring section(int id) {
-    wstring name = L"Gamepad " + to_wstring(id);
+    wstring name = (id >= 4 ? L"Raw " : L"Gamepad ") + to_wstring(id);
     if (id >= 4 && id < 20) {
         auto &c = caps[id - 4];
-        name += L"-" + to_wstring(c.wMid) + L"-" + to_wstring(c.wPid);
+        name += L"-" + to_wstring(c.vendor) + L"-" + to_wstring(c.product);
     }
     return name;
 }
@@ -240,7 +329,7 @@ static void profile(Mapping &cfg, int id, bool write, Update *batch = nullptr) {
     cfg = m;
 }
 
-// Keep Auto as the saved selector, but resolve WinMM labels, limits and profile by hardware.
+// Keep Auto as the saved selector, but resolve raw controller labels, limits and profile by hardware.
 static int resolved(int selected, const Pad &p) {
     return selected < 0 && p.connected && p.id >= 4 ? p.id : selected;
 }
@@ -250,10 +339,10 @@ static void refreshMapping(const Pad &p) {
         connectedLast = false;
         return;
     }
-    if (connectedLast && padCfg.device == resolved(selectedDevice, p))
+    int id = resolved(selectedDevice, p);
+    if (connectedLast && padCfg.device == id && (id < 4 || padCfg.hardware == caps[id - 4]))
         return;
     connectedLast = true;
-    int id = resolved(selectedDevice, p);
     auto name = section(id);
     if (activeSection != name || id >= 4) {
         Mapping next;
@@ -264,7 +353,8 @@ static void refreshMapping(const Pad &p) {
 }
 static void reconnect() {
     autoSlot = -1;
-    retry = 0;
+    retry = checkXboxAt = 0;
+    backupSlot = -1;
     connectedLast = false;
     for (auto &c : caps)
         c = {};

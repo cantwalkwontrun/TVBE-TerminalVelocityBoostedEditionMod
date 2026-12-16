@@ -1,0 +1,139 @@
+// The menu edits the target while the renderer keeps the last working output.
+// Only change the device between frames, after repeated arrow presses settle.
+struct DisplayMode {
+    int mode;
+    Output size;
+    bool operator==(const DisplayMode &) const = default;
+};
+static DisplayMode selectedDisplay() { return {cfg.mode, cfg.resolution}; }
+static DisplayMode activeDisplay{};
+static bool outputUnknown;
+static ULONGLONG displayDue;
+static const char *displayNotice;
+static void queueDisplay(ULONGLONG now) {
+    displayNotice = nullptr;
+    displayDue = now + 400;
+}
+static void recordDisplay(DisplayMode target) {
+    activeDisplay = target;
+    outputUnknown = false;
+    border = target.mode == 2;
+    exclusiveSession = target.mode == 1;
+    framed = nullptr;
+}
+template<class Switch>
+static void applyDisplay(ULONGLONG now, Switch changeMode) {
+    if (!displayDue || now < displayDue)
+        return;
+    displayDue = 0;
+    auto target = selectedDisplay();
+    const auto previous = activeDisplay;
+    bool changed = outputUnknown || target != previous;
+    bool success = !changed || changeMode(target);
+    if (success) {
+        try {
+            Update u;
+            cfg.persist(u, true);
+            u.commit();
+            recordDisplay(target);
+            return;
+        } catch (...) {
+            displayNotice = "File error";
+        }
+    } else
+        displayNotice = "Mode unavailable";
+    cfg.mode = previous.mode;
+    cfg.resolution = previous.size;
+    if (changed && !changeMode(previous)) {
+        outputUnknown = true;
+        border = false;
+        framed = nullptr;
+        displayNotice = "Retry display mode";
+        return;
+    }
+    recordDisplay(previous);
+}
+// The stock reset overwrites the requested size with the monitor bounds.
+// Its helper receives the width and height pointers in EDI and EBX.
+// Preserve the original calling convention for normal game-initiated resets.
+static volatile int changingDisplay;
+__declspec(naked) static void resetDimensions() {
+    __asm {
+        cmp changingDisplay, 0
+        jne requested
+        mov eax, 050a850h
+        jmp eax
+    requested:
+        mov eax, 1
+        ret
+    }
+}
+#ifndef TVBE_TEST
+static bool resizeGame(HWND w, DisplayMode target) {
+    // Build 12219262: same main-window method as the game's Alt+Enter
+    // handler. It manages the swap chain and releases/reloads device resources.
+    auto window = reinterpret_cast<int *>(game(0x142c690));
+    const int windowed = target.mode != 1;
+    const auto [width, height] = target.size;
+    game(0x7d158c) = game(0x142c68c) = width;
+    game(0x7d1590) = game(0x142c688) = height;
+    game(0xe984d4) = game(0x7cbbd4) = windowed;
+    // The exclusive reset path takes dimensions from the primary D3D
+    // output record, unlike the in-place windowed resize.
+    game(0x1332f58) = width;
+    game(0x1332f5c) = height;
+    int error = game(0x74a800);
+    changingDisplay = 1;
+    bool ok = reinterpret_cast<bool(__thiscall *)(void *, int *)>(0x569b90)(window, &error);
+    changingDisplay = 0;
+    reinterpret_cast<void(__thiscall *)(int *)>(0x4db430)(&error);
+    if (!ok || window[5] != width || window[6] != height || game(0x1332ed0) != windowed ||
+        game(0x1332f58) != width || game(0x1332f5c) != height)
+        return false;
+    if (!windowed)
+        return game(0x123fa9c) == width && game(0x123faa0) == height;
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &info))
+        return false;
+    LONG style = GetWindowLongW(w, GWL_STYLE);
+    LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+    RECT rect{0, 0, width, height};
+    if (target.mode == 2) {
+        style = (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP;
+        ex &= ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+        rect = info.rcMonitor;
+    } else {
+        style = (style & ~WS_POPUP) | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        if (!AdjustWindowRectEx(&rect, style, FALSE, ex))
+            return false;
+        const auto area = info.rcWork;
+        LONG x = max(area.left, (area.right + area.left - (rect.right - rect.left)) / 2);
+        LONG y = max(area.top, (area.bottom + area.top - (rect.bottom - rect.top)) / 2);
+        OffsetRect(&rect, x - rect.left, y - rect.top);
+    }
+    SetWindowLongW(w, GWL_STYLE, style);
+    SetWindowLongW(w, GWL_EXSTYLE, ex);
+    RECT client{};
+    return SetWindowPos(w, HWND_NOTOPMOST, rect.left, rect.top, rect.right - rect.left,
+                        rect.bottom - rect.top, SWP_FRAMECHANGED | SWP_NOACTIVATE) &&
+           GetClientRect(w, &client) && client.right == width && client.bottom == height;
+}
+static void serviceDisplay(HWND w) {
+    if (!displayDue || GetTickCount64() < displayDue || IsIconic(w))
+        return;
+    auto window = reinterpret_cast<int *>(game(0x142c690));
+    if (!window || reinterpret_cast<HWND>(window[1]) != w || window[2] <= 0 || window[3] <= 0 ||
+        game(0x1406bac) != 0x5146c0 || game(0x1332f60) != window[1] ||
+        game(0x7ce070) > 0 || !game(0x1332d58) || !game(0xf3dc44) ||
+        *reinterpret_cast<unsigned char *>(0x1332ea0) || *reinterpret_cast<unsigned char *>(0xf63f36)) {
+        if (GetTickCount64() - displayDue > 5000) {
+            displayDue = 0;
+            cfg.mode = activeDisplay.mode;
+            cfg.resolution = activeDisplay.size;
+            displayNotice = "Display busy";
+        }
+        return;
+    }
+    applyDisplay(GetTickCount64(), [w](DisplayMode mode) { return resizeGame(w, mode); });
+}
+#endif

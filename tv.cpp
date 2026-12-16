@@ -45,7 +45,8 @@ static bool verified() {
                                32);
 }
 
-#include <mmsystem.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Gaming.Input.h>
 #include <mutex>
 #include "storage.h"
 #include "gamepad.h"
@@ -82,20 +83,32 @@ static int &game(uintptr_t va) { return *reinterpret_cast<int *>(va); }
 #endif
 #include "display.h"
 #include "adapter.h"
+#include "live_display.h"
 static void loadSelected() {
+    if (selectedDevice >= 4) {
+        lastXbox = clamp(pref(L"LastPad", -1), -1, 3);
+        profile(backupMapping, lastXbox, false);
+    }
     Pad p = sample(selectedDevice);
     int id = resolved(selectedDevice, p);
     profile(padCfg, id, false);
     activeSection = section(id);
     connectedLast = p.connected;
 }
+// Playback snapshots this aligned pointer once per buffer. The game still
+// reads and writes its own mixer settings at the original address.
+static constexpr array<float, 24> stereoMix = {.5f, 0, .25f, .25f, 0, .5f, .25f, .25f};
+static constexpr array<float, 24> monoMix = {.25f, .25f, .25f, .25f, .25f, .25f, .25f, .25f};
+static constexpr LONG nativeMix = 0x7c36f8;
+alignas(4) static volatile LONG playbackMix = nativeMix;
+#include "audio.h"
 static void activate(const Preferences &cfg) {
+    InterlockedExchange(&requestedRate, cfg.rate);
+    InterlockedExchange(&playbackMix, cfg.playback == 0 ? LONG(uintptr_t(monoMix.data())) :
+                                      cfg.playback == 1 ? LONG(uintptr_t(stereoMix.data())) : nativeMix);
     fps = float(cfg.limit);
     analogue = cfg.pad;
-    Pad p = analogue ? sample(selectedDevice) : Pad{};
-    if (analogue)
-        refreshMapping(p);
-    publish(p);
+    pollControllers(analogue);
     InterlockedExchange(&configured, analogue);
 }
 static void __fastcall frame(void *self, void *, float dt) {
@@ -107,9 +120,7 @@ static void __fastcall frame(void *self, void *, float dt) {
         unique_lock<mutex> guard(deviceLock, try_to_lock);
         if (guard && analogue) {
             try {
-                Pad p = pid == GetCurrentProcessId() ? sample(selectedDevice) : Pad{};
-                refreshMapping(p);
-                publish(p);
+                pollControllers(pid == GetCurrentProcessId());
             } catch (...) {
                 publish(Pad{});
                 connectedLast = false;
@@ -118,6 +129,9 @@ static void __fastcall frame(void *self, void *, float dt) {
     }
     if (pid != GetCurrentProcessId())
         return;
+#ifndef TVBE_TEST
+    serviceDisplay(w);
+#endif
     static ULONGLONG checkAt;
     if (border && !IsIconic(w) && (w != framed || GetTickCount64() >= checkAt)) {
         checkAt = GetTickCount64() + 750;
@@ -145,7 +159,7 @@ static void __fastcall frame(void *self, void *, float dt) {
 }
 #include "backups.h"
 #include "menu.h"
-// The largest edit is the 24-float mixer. All supported sites lie in a single region.
+// All supported edits lie within a single memory region.
 static bool unsafeProtection = false;
 static bool change(uintptr_t site, const void *bytes, size_t length) {
     BYTE before[96];
@@ -251,8 +265,7 @@ static int __cdecl options() {
         cfg = Preferences::load();
         selectedDevice = clamp(pref(L"Device", 0), 0, 20) - 1;
         loadSelected();
-        memcpy(originalMixer.data(), (void *)0x7c36f8, 96);
-        auto patches = plan(cfg.mode != 1, cfg.stereo);
+        auto patches = plan(cfg.mode != 1);
         if (!patches.valid()) {
             MessageBoxW(nullptr, L"Game code differs from the expected build. TVBE disabled.", L"TVBE",
                         MB_OK);
@@ -265,8 +278,7 @@ static int __cdecl options() {
         game(0xe984d4) = cfg.mode != 1;
         game(0x142c630) = adapter;
         game(0x7d150c) = 0;
-        border = cfg.mode == 2;
-        exclusiveSession = cfg.mode == 1;
+        recordDisplay(selectedDisplay());
         if (!stock())
             return 0;
         try {

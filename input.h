@@ -6,18 +6,22 @@ static DWORD packet;
 static WORD previousKeys;
 static bool packetConnected;
 static Mapping flightMap;
-static Pad current(Mapping *cfg = nullptr) {
+static WORD extraMenuKeys;
+static Pad current(Mapping *cfg = nullptr, WORD *extra = nullptr) {
     AcquireSRWLockShared(&padLock);
     Pad result = latest;
+    if (extra)
+        *extra = extraMenuKeys;
     if (cfg)
         *cfg = flightMap;
     ReleaseSRWLockShared(&padLock);
     return result;
 }
-static void publish(Pad p) {
+static void publish(Pad p, WORD extra = 0, const Mapping *mapping = nullptr) {
     AcquireSRWLockExclusive(&padLock);
     latest = p;
-    flightMap = padCfg;
+    flightMap = mapping ? *mapping : padCfg;
+    extraMenuKeys = extra;
     ReleaseSRWLockExclusive(&padLock);
 }
 static int &game(uintptr_t va);
@@ -45,11 +49,34 @@ static WORD menuKeys(const Pad &p, const Mapping &m) {
         k |= XINPUT_GAMEPAD_DPAD_RIGHT;
     return k;
 }
+static void pollControllers(bool active) {
+    if (!active) {
+        connectedLast = false;
+        publish({});
+        return;
+    }
+    auto primaryInput = sample(selectedDevice);
+    refreshMapping(primaryInput);
+    if (selectedDevice < 4) {
+        publish(primaryInput);
+        return;
+    }
+    const auto pad = backupGamepad();
+    int fallback = pad.id == lastXbox ? lastXbox : -1;
+    if (pad.connected && backupMapping.device != fallback)
+        profile(backupMapping, fallback, false);
+    if (!primaryInput.connected && pad.connected) {
+        publish(pad, 0, &backupMapping);
+        return;
+    }
+    publish(primaryInput, pad.connected ? menuKeys(pad, backupMapping) : 0);
+}
 extern "C" DWORD WINAPI TVState(DWORD i, XINPUT_STATE *s) {
     if (i || !s || !InterlockedCompareExchange(&configured, 0, 0))
         return XInputGetState(i, s);
     Mapping m;
-    Pad p = current(&m);
+    WORD extra = 0;
+    Pad p = current(&m, &extra);
     if (!p.connected) {
         AcquireSRWLockExclusive(&packetLock);
         packetConnected = false;
@@ -60,7 +87,7 @@ extern "C" DWORD WINAPI TVState(DWORD i, XINPUT_STATE *s) {
 
     // Only menu navigation uses the engine's translated controller state.
     if (!game(0xc340e8) || game(0xc2024c) || game(0xbf7b40) || game(0x7c7514) == 200)
-        out.Gamepad.wButtons = menuKeys(p, m);
+        out.Gamepad.wButtons = extra ? extra : menuKeys(p, m);
     AcquireSRWLockExclusive(&packetLock);
     if (!packetConnected || out.Gamepad.wButtons != previousKeys) {
         ++packet;
@@ -94,6 +121,7 @@ static void originalButtons() {
 static void buttons() {
     static uint64_t previous;
     static int previousDevice = -1;
+    static ControllerCaps previousHardware;
     if (!InterlockedCompareExchange(&configured, 0, 0)) {
         previous = 0;
         originalButtons();
@@ -101,7 +129,8 @@ static void buttons() {
     }
     Mapping m;
     Pad p = current(&m);
-    if (p.id != previousDevice) {
+    if (p.id != previousDevice || p.hardware != previousHardware) {
+        previousHardware = p.hardware;
         previous = 0;
         previousDevice = p.id;
     }
@@ -109,11 +138,13 @@ static void buttons() {
         previous = 0;
         game(0xc20340) = 0;
     } else {
+        // Native order is fire, weapon, accelerate, decelerate, cycle, view, radar.
+        static constexpr int nativeAction[] = {0, 1, 4, 2, 3, 5, 6};
         int held = 0;
         for (int i = 0; i < 7; i++) {
             int b = m.btn[i];
             if (p.down(b) && ((i != 2 && i != 5 && i != 6) || !(previous & (1ull << (b - 1)))))
-                held |= game(0x7c7550 + i * 4);
+                held |= game(0x7c7550 + nativeAction[i] * 4);
         }
         game(0xc20340) = held;
         int pause = m.btn[7];
@@ -124,6 +155,7 @@ static void buttons() {
     originalButtons();
 }
 struct Throttle {
+    ControllerCaps hardware{};
     int64_t remainder = 0;
     int device = -2, axis = -1;
     int integrate(int speed, int dt, int id, int source) {
@@ -148,6 +180,9 @@ static void applyAxes(const Pad &p, const Mapping &m) {
         game(0xc6b488) = max(0, turn);
     }
     if (pitch) {
+        // The game flips the combined pitch again for its mouse/keyboard setting.
+        if (game(0xc34100))
+            pitch = -pitch;
         game(0xc6b4d4) = max(0, pitch);
         game(0xc6b480) = max(0, -pitch);
     }
@@ -158,6 +193,10 @@ static void applyAxes(const Pad &p, const Mapping &m) {
     game(0xc6b470) = 0;
     game(0xc34048) = 0;
     if (speed && !game(0xc62690) && !game(0xc340b8)) {
+        if (throttle.hardware != p.hardware) {
+            throttle = {};
+            throttle.hardware = p.hardware;
+        }
         int change = throttle.integrate(speed, game(0xc202f0), p.id, m.axes[3]);
         auto next = int64_t(game(0xc3404c)) + change;
         game(0xc3404c) = int(clamp<int64_t>(next, 0x4000, 0xffff));

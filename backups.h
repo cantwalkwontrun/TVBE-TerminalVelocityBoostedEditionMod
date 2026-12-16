@@ -14,7 +14,16 @@ static bool validHeader(const string &data) {
            memchr(data.data() + 20, 0, 40) && memchr(data.data() + 60, 0, 40);
 }
 static string signature(const string &data) { return to_string(data.size()) + " " + hashBytes(data); }
-static bool legacy(const fs::path &f) { return f.parent_path().filename().wstring().size() == 23; }
+static bool legacy(const fs::path &f) {
+    const auto name = f.parent_path().filename().wstring();
+    constexpr wchar_t pattern[] = L"####-##-## ##-##-##-###";
+    if (name.size() != size(pattern) - 1)
+        return false;
+    for (size_t i = 0; i < name.size(); ++i)
+        if (pattern[i] == L'#' ? (name[i] < L'0' || name[i] > L'9') : name[i] != pattern[i])
+            return false;
+    return true;
+}
 static string verifiedSlot(const fs::path &f) {
     auto data = readBytes(f);
     if (!validHeader(data))
@@ -74,9 +83,23 @@ static void pruneManaged() {
     for (size_t n = 0; n + 30 < rollingHistory.size();) {
         auto dir = rollingHistory[n];
         bool keep = false;
-        for (auto &v : history)
-            if (!v.empty() && v.front().parent_path() == dir)
+        for (const auto &v : history) {
+            auto candidate = find_if(v.begin(), v.end(), [&](const auto &p) { return p.parent_path() == dir; });
+            if (candidate == v.end())
+                continue;
+            // Never expire a slot without a readable, verified newer copy.
+            if (none_of(v.begin(), candidate, [](const auto &path) {
+                    try {
+                        verifiedSlot(path);
+                        return true;
+                    } catch (...) {
+                        return false;
+                    }
+                })) {
                 keep = true;
+                break;
+            }
+        }
         if (keep) {
             ++n;
             continue;
@@ -379,5 +402,29 @@ static void restoreSettings() {
     } catch (...) {
         rollbackSettings();
         throw;
+    }
+}
+
+// WinMain's final argument cleanup follows the game's configuration writes.
+// Keep the persisted request for startup recovery if normal exit is skipped.
+static bool restoreOnExit;
+static void scheduleRestore(bool requested) {
+    setpref(L"Restore", requested);
+    restoreOnExit = requested;
+}
+static void finishRestore() {
+    if (!restoreOnExit)
+        return;
+    restoreOnExit = false;
+    if (pref(L"Restore", 0))
+        restoreSettings();
+}
+static void __cdecl shutdownFree(void *args) {
+    reinterpret_cast<void(__cdecl *)(void *)>(0x4737c0)(args);
+    try {
+        finishRestore();
+    } catch (...) {
+        MessageBoxW(nullptr, L"Settings restore failed. Check the TVBE backups before removing the DLL.",
+                    L"TVBE", MB_OK | MB_ICONWARNING);
     }
 }

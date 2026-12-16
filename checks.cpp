@@ -41,6 +41,20 @@ int main() {
             CHECK(scaled(flight, stick, 1) == -pitch);
         }
     }
+    for (int mouse : {0, 1}) {
+        game(0xc34100) = mouse;
+        for (int invert : {0, 1}) {
+            Mapping mapping;
+            mapping.invert[1] = invert;
+            applyAxes(p, mapping);
+            auto output = game(0xc6b4d4) - game(0xc6b480);
+            CHECK((mouse ? output : -output) == -scaled(mapping, p, 1));
+        }
+        game(0xc6b4d4) = 123;
+        applyAxes(Pad{}, m);
+        CHECK(game(0xc6b4d4) == 123);
+    }
+    game(0xc34100) = 0;
     printf("PASS gameplay-only Y inversion on both sticks\n");
     Mapping remap;
     remap.axes[1] = 5;
@@ -76,17 +90,34 @@ int main() {
         game(0x7c7550 + i * 4) = 1 << i;
     publish(p);
     buttons();
-    CHECK(game(0xc20340) == (1 | 8 | 32));
+    CHECK(game(0xc20340) == (1 | 4 | 32));
     buttons();
-    CHECK(game(0xc20340) == (1 | 8));
+    CHECK(game(0xc20340) == (1 | 4));
     publish(fromXbox(1, g));
     buttons();
-    CHECK(game(0xc20340) == (1 | 8 | 32));
+    CHECK(game(0xc20340) == (1 | 4 | 32));
     buttons();
-    CHECK(game(0xc20340) == (1 | 8));
+    CHECK(game(0xc20340) == (1 | 4));
     publish(Pad{});
     buttons();
     CHECK(!game(0xc20340));
+    int nativeMasks[] = {4, 1, 32, 16, 2, 128, 64};
+    int expectedMasks[] = {4, 1, 2, 32, 16, 128, 64};
+    for (int i = 0; i < 7; ++i)
+        game(0x7c7550 + 4 * i) = nativeMasks[i];
+    for (int i = 0; i < 7; ++i) {
+        auto single = p;
+        single.buttons = 1ull << (m.btn[i] - 1);
+        publish(single, 0, &m);
+        buttons();
+        CHECK(game(0xc20340) == expectedMasks[i]);
+        buttons();
+        CHECK(game(0xc20340) == ((i == 2 || i >= 5) ? 0 : expectedMasks[i]));
+        publish({});
+        buttons();
+    }
+    for (int i = 0; i < 7; ++i)
+        game(0x7c7550 + 4 * i) = 1 << i;
     m.invert[0] = 1;
     CHECK(scaled(m, p, 0) < 0);
     m.axes[0] = 3;
@@ -108,7 +139,7 @@ int main() {
     printf("PASS axes, dead zone, inversion, remap, held/edge buttons, disconnect, menu and 262144 "
            "positions\n");
     Pad probe;
-    printf("physical slot 1 %d, Windows joystick 1 %d\n", query(0, probe), query(4, probe));
+    printf("physical slot 1 %d, Windows joystick 1 %d\n", DevicePoll{}.read(0, probe), DevicePoll{}.read(4, probe));
     root = fs::temp_directory_path() / (L"TVBE-test-" + uniqueTag());
     CHECK(fs::create_directory(root));
     struct Cleanup {
@@ -142,6 +173,19 @@ int main() {
     CHECK(primary.index(primary.size));
     unsigned char keys[520]{};
     game(0xc34024) = int(keys);
+    game(0xc34104) = 0;
+    game(0x7c7584) = 1;
+    game(0xc57248) = 4;
+    keys[28] = 1;
+    menu::renderMouse();
+    CHECK(game(0xc34104) == 1 && game(0x7c7584) == 0 && !keys[28]);
+    keys[0x4b] = 1;
+    menu::renderMouse();
+    CHECK(game(0xc34104) == 0 && game(0x7c7584) == 1 && !keys[0x4b]);
+    keys[0x4d] = 1;
+    menu::mouseChoice(3, keys);
+    CHECK(!keys[0x4d] && keys[28]);
+    keys[28] = 0;
     auto pick = [&](int id, int sel, bool enter = true) {
         game(0xc57240) = id;
         game(0xc57248) = sel;
@@ -151,6 +195,9 @@ int main() {
         keys[28] = enter;
         menu::render();
     };
+    keys[0x4d] = 1;
+    pick(5, 5, false);
+    CHECK(!keys[0x4d] && keys[28]);
     pick(5, 0, false);
     CHECK(string((char *)game(0xc57204)) == "Control : Gamepad");
     pick(5, 0);
@@ -173,8 +220,59 @@ int main() {
     pick(4, 4);
     pick(4, 0);
     CHECK(cfg.mode == 0);
-    pick(3, 6);
-    CHECK(cfg.stereo);
+    pick(3, 3);
+    CHECK(cfg.playback == 0 && playbackMix == LONG(uintptr_t(monoMix.data())));
+    pick(3, 3);
+    CHECK(cfg.playback == 1 && Preferences::load().playback == 1);
+    const auto captured = playbackMix;
+    CHECK(uintptr_t(captured) == uintptr_t(stereoMix.data()));
+    pick(3, 3);
+    CHECK(cfg.playback == 2 && playbackMix == nativeMix && Preferences::load().playback == 2);
+    CHECK(reinterpret_cast<const float *>(captured)[0] == 0.5f);
+    auto audioLock = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(audioLock != INVALID_HANDLE_VALUE);
+    pick(3, 3);
+    CloseHandle(audioLock);
+    CHECK(cfg.playback == 2 && playbackMix == nativeMix && menu::status == "File error");
+    keys[0x4b] = 1;
+    pick(3, 3, false);
+    CHECK(cfg.playback == 1 && playbackMix == captured);
+    game(0x7c7868) = 500;
+    game(0x7c7870) = 6;
+    for (auto rate : mixRates) {
+        pick(3, 2);
+        CHECK(cfg.rate == rate && Preferences::load().rate == rate && !keys[28]);
+        short planes[4][961]{};
+        auto fill = [](short *a, short *b, short *c, short *d) {
+            int n = renderRate * 60 / 500 / 6;
+            for (int i = 0; i < n; ++i) {
+                a[i] = short(i);
+                b[i] = short(-i);
+                c[i] = 32767;
+                d[i] = -32768;
+            }
+            return n;
+        };
+        CHECK(mixTick(fill, planes[0], planes[1], planes[2], planes[3]) == 960);
+        CHECK(renderRate == rate && planes[0][959] == rate / 50 - 1);
+        for (int i = 0; i < 960; i++)
+            CHECK(planes[0][i] == -planes[1][i] && planes[2][i] == 32767 && planes[3][i] == -32768);
+        CHECK(!planes[3][960]);
+    }
+    keys[0x4d] = 1;
+    pick(3, 1, false);
+    CHECK(keys[28] && !keys[0x4d]);
+    keys[0x4b] = 1;
+    game(0x7c74e4) = 65536;
+    pick(3, 5, false);
+    CHECK(game(0x7c74e4) == 49152);
+    pick(4, 3);
+    CHECK(!keys[28]);
+    keys[0x4b] = 1;
+    pick(4, 4, false);
+    CHECK(keys[28] && !keys[0x4b]);
+    keys[28] = 0;
+    printf("PASS live audio on/off, buffer consistency, persistence and locked profile\n");
     docs = root / L"documents";
     fs::create_directories(docs);
 
@@ -274,6 +372,19 @@ int main() {
     CHECK(snapshot() == 0 && !backupError);
     printf("PASS identical timestamps, locked sibling, rolling expiry, fresh status\n");
     printf("PASS truncation, manual pinning, skipped slot warning and quarantine recovery\n");
+    auto recoverable = history[1].front();
+    writeBytes(second, good);
+    snapshot(true);
+    writeBytes(history[1].front().wstring() + L".sha256", "corrupt");
+    fs::remove(second);
+    for (int j = 0; j < 32; ++j) {
+        other[302] = char(1 + j);
+        writeBytes(file, other);
+        snapshot(true);
+    }
+    CHECK(verifiedSlot(recoverable) != good);
+    CHECK(legacy(fs::path(L"2025-12-15 12-23-01-210") / slotname(1)));
+    CHECK(!legacy(fs::path(L"abcdefghijklmnopqrstuvw") / slotname(1)));
     rolling = false;
     printf("PASS opt-in rolling limit preserves prior history\n");
     printf("PASS deduplication, valid restore, corruption and staging isolation\n");
@@ -333,27 +444,25 @@ int main() {
     printf("40 edits median %.3f ms p95 %.3f ms\n", times[19], times[37]);
     selectedDevice = -1;
     connectedLast = false;
-    caps[0].wNumAxes = 2;
-    caps[0].wNumButtons = 10;
+    caps[0].axes = 2;
+    caps[0].buttons = 10;
     auto two = defaults(4);
     CHECK(!two.axes[2] && !two.axes[3]);
     two.cycleAxis(1, 1);
     CHECK(!two.axes[1]);
     two.cycleAxis(1, -1);
     CHECK(two.axes[1] == 2);
-    caps[0].wMid = 99;
-    caps[0].wPid = 1;
+    caps[0].vendor = 99;
+    caps[0].product = 1;
     nav.id = 4;
     refreshMapping(nav);
     CHECK(padCfg.device == 4 && padCfg.btn[0] == 1);
     padCfg.gain = 155;
     profile(padCfg, 4, true);
-    refreshMapping(Pad{});
-    caps[0].wPid = 2;
+    caps[0].product = 2;
     refreshMapping(nav);
     CHECK(padCfg.gain == 100);
-    refreshMapping(Pad{});
-    caps[0].wPid = 1;
+    caps[0].product = 1;
     refreshMapping(nav);
     CHECK(padCfg.gain == 155);
     Mapping js = defaults(4);
@@ -375,6 +484,158 @@ int main() {
     dpad.id = 4;
     publish(dpad);
     CHECK(routedIndex(0) == MAXDWORD);
+    // Hardware-free raw joystick coverage, including all eight hat directions.
+    bool rawButtons[33]{};
+    rawButtons[0] = rawButtons[31] = rawButtons[32] = true;
+    double rawAxes[] = {0, 1, .5, .5, NAN, 2.0};
+    auto raw = rawPad(4, rawButtons, Switch::Center, rawAxes);
+    CHECK(raw.down(1) && raw.down(32) && !raw.down(33));
+    CHECK(raw.axis[0] == -32767 && raw.axis[1] == -32767 && !raw.axis[2] &&
+          !raw.axis[3] && !raw.axis[4] && raw.axis[5] == 32767);
+    js.axes[2] = 6;
+    js.invert[2] = 1;
+    CHECK(scaled(js, raw, 2) == -65535);
+    const int hats[] = {0, 1, 9, 8, 10, 2, 6, 4, 5};
+    for (int i = 0; i <= 8; ++i) {
+        auto hat = rawPad(4, {}, Switch(i), {});
+        CHECK((menuKeys(hat, js) & 15) == hats[i]);
+    }
+    static bool online = false;
+    mockPoll = [](int id, Pad &pad) {
+        if (!online || id != 4)
+            return false;
+        bool buttons[] = {false, false, true};
+        double axes[] = {0.75, 0.25, 0.5, 0.5};
+        pad = rawPad(id, buttons, Switch::Center, axes);
+        pad.hardware = caps[0] = {4, 12, true, 100, 111};
+        return true;
+    };
+    auto savedProfile = readBytes(ini);
+    menu::owner = 5;
+    menu::go(menu::Native);
+    cfg.pad = false;
+    game(0xc340fc) = 1;
+    pick(5, 0);
+    CHECK(cfg.pad && selectedDevice == 4 && configured && !connectedLast);
+    pick(5, 3);
+    CHECK(menu::page == menu::Controller);
+    online = true;
+    pick(5, 1);
+    CHECK(connectedLast && padCfg.device == 4 && padCfg.pov && padCfg.buttonCount == 12);
+    pick(5, 4);
+    pick(5, 0);
+    CHECK(padCfg.axes[0] == 2);
+    pick(5, 5);
+    pick(5, 1);
+    CHECK(padCfg.axes[0] == 2);
+    activate(cfg);
+    buttons();
+    CHECK(game(0xc20340) == 16);
+    buttons();
+    CHECK(!game(0xc20340));
+    auto replacement = current();
+    replacement.hardware.product++;
+    publish(replacement);
+    buttons();
+    CHECK(game(0xc20340) == 16);
+    online = false;
+    pick(5, 1);
+    activate(cfg);
+    buttons();
+    CHECK(!connectedLast && !current().connected && !game(0xc20340));
+    online = true;
+    menu::go(menu::Native);
+    pick(5, 0);
+    CHECK(selectedDevice == -1 && cfg.pad);
+    pick(5, 0);
+    CHECK(!cfg.pad);
+    pick(5, 3);
+    pick(5, 0);
+    CHECK(cfg.pad && selectedDevice == 4 && configured && pref(L"Device", 0) == 5);
+    CHECK(!game(0xc340fc) && !game(0xc34048));
+    static bool xboxOnline = true;
+    online = false;
+    mockPoll = [](int id, Pad &pad) {
+        if (id == 2 && xboxOnline) {
+            XINPUT_GAMEPAD state{};
+            state.wButtons = XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_UP;
+            state.sThumbLX = 32767;
+            pad = fromXbox(id, state);
+            return true;
+        }
+        if (id != 4 || !online)
+            return false;
+        double axes[] = {0.25, 0.5};
+        pad = rawPad(id, {}, Switch::Center, axes);
+        pad.hardware = caps[0] = {2, 0, false, 100, 222};
+        return true;
+    };
+    Update resetPad;
+    Mapping standard;
+    profile(standard, -1, true, &resetPad);
+    resetPad.set(L"LastPad", 0);
+    resetPad.commit();
+    menu::go(menu::Native);
+    pick(5, 0);
+    CHECK(selectedDevice == -1 && current().id == 2 && pref(L"LastPad", -1) == 0);
+    selectedDevice = 0;
+    cfg.pad = false;
+    game(0xc340fc) = 0;
+    keys[0x4b] = 1;
+    pick(5, 0, false);
+    CHECK(selectedDevice == -1 && cfg.pad && current().id == 2 && pref(L"LastPad", -1) == 0);
+    keys[0x4b] = 1;
+    pick(5, 0, false);
+    Mapping flight;
+    CHECK(selectedDevice == 4 && !connectedLast && current(&flight).id == 2 && flight.device == -1);
+    pick(5, 1);
+    CHECK(current(&flight).id == 2 && flight.invert[1] && flight.device == -1);
+    Mapping reloaded;
+    profile(reloaded, -1, false);
+    CHECK(reloaded.invert[1] && selectedDevice == 4);
+    pick(5, 1);
+    CHECK(current(&flight).id == 2 && !flight.invert[1]);
+    game(0xc340e8) = 0;
+    XINPUT_STATE navigation{};
+    constexpr WORD expectedKeys = XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_RIGHT;
+    CHECK(TVState(0, &navigation) == ERROR_SUCCESS && navigation.Gamepad.wButtons == expectedKeys);
+    pick(5, 3);
+    CHECK(menu::page == menu::Controller && current().id == 2);
+    online = true;
+    pick(5, 1);
+    CHECK(current(&flight).id == 4 && flight.device == 4 && scaled(flight, current(), 0) < 0);
+    CHECK(TVState(0, &navigation) == ERROR_SUCCESS && navigation.Gamepad.wButtons == expectedKeys);
+    online = false;
+    pollControllers(true);
+    CHECK(current(&flight).id == 2 && scaled(flight, current(), 0) > 0);
+    pollControllers(false);
+    CHECK(TVState(0, &navigation) == ERROR_DEVICE_NOT_CONNECTED);
+    reconnect();
+    online = true;
+    xboxOnline = false;
+    CHECK(sample(-1).id == 4);
+    xboxOnline = true;
+    checkXboxAt = 0;
+    CHECK(sample(-1).id == 2);
+    printf("PASS Gamepad to Joystick, dual-device menus, unplug fallback, focus loss and Auto priority\n");
+    mockPoll = nullptr;
+    printf("After enumeration: Windows gamepads %u, raw devices %u\n", wgi::Gamepad::Gamepads().Size(),
+           wgi::RawGameController::RawGameControllers().Size());
+    if (DevicePoll{}.read(0, probe) && !DevicePoll{}.read(4, probe)) {
+        selectedDevice = 4;
+        reconnect();
+        loadSelected();
+        activate(cfg);
+        XINPUT_CAPABILITIES capability{};
+        CHECK(current().id == 0 && TVState(0, &navigation) == ERROR_SUCCESS);
+        CHECK(TVCaps(0, 0, &capability) == ERROR_SUCCESS);
+        printf("PASS connected XInput slot 1 state and capabilities with offline Joystick 1 selected\n");
+    }
+    writeBytes(ini, savedProfile);
+    selectedDevice = -1;
+    reconnect();
+    loadSelected();
+    printf("PASS virtual joystick, POV, rescan, axis persistence and device switching\n");
     auto contents = readBytes(ini);
     writeBytes(ini, "[tvbe]\r\nfps=90\r\nFPS =100\r\nrestore=1\r\n");
     setpref(L"FPS", 120);
@@ -399,9 +660,26 @@ int main() {
     primary.modes = {primary.size, {1280, 720}};
     cfg = Preferences::load();
     menu::owner = 4;
+    menu::go(menu::Native);
+    keys[0x4b] = 1;
+    pick(4, 0, false);
+    int resets = 0;
+    auto accept = [&](DisplayMode) { ++resets; return true; };
+    applyDisplay(displayDue - 1, accept);
+    CHECK(!resets && pref(L"Width", 0) == 4000);
+    applyDisplay(displayDue, accept);
+    CHECK(resets == 1 && !displayDue);
+    CHECK(cfg.mode == 0 && cfg.resolution == primary.size && pref(L"Width", 0) == 2560 && pref(L"Height", 0) == 1440);
+    primary.exclusive.push_back(primary.size);
+    cfg.resolution = {900, 600};
+    pick(4, 0);
+    CHECK(cfg.mode == 1 && cfg.resolution == primary.size);
+    cfg.resolution = {4000, 2200};
     menu::go(menu::Custom);
     keys[0x4b] = 1;
     pick(4, 0, false);
+    applyDisplay(displayDue, accept);
+    CHECK(resets == 2);
     CHECK(cfg.mode == 0 && (Preferences::load().resolution == Output{2559, 1440}));
     menu::go(menu::Native);
     pick(4, 1);
@@ -414,13 +692,52 @@ int main() {
     menu::go(menu::Custom);
     keys[0x4b] = 1;
     pick(4, 1, false);
+    applyDisplay(displayDue, accept);
     CHECK((Preferences::load().resolution == Output{600, 999}));
+    keys[0x4b] = 1;
+    pick(4, 1, false);
+    int tries = 0;
+    applyDisplay(displayDue, [&](DisplayMode m) { ++tries; return m == activeDisplay; });
+    CHECK(tries == 2 && displayNotice && cfg.resolution == activeDisplay.size);
+    CHECK(Preferences::load().resolution == activeDisplay.size);
+    keys[0x4b] = 1;
+    pick(4, 1, false);
+    held = CreateFileW(ini.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    applyDisplay(displayDue, accept);
+    CloseHandle(held);
+    CHECK(displayNotice && selectedDisplay() == activeDisplay && cfg.resolution == Preferences::load().resolution);
+    keys[0x4b] = 1;
+    pick(4, 1, false);
+    int attempts = 0;
+    applyDisplay(displayDue, [&](DisplayMode) { ++attempts; return false; });
+    CHECK(attempts == 2 && outputUnknown && !border && selectedDisplay() == activeDisplay);
+    queueDisplay(0);
+    applyDisplay(displayDue, [&](DisplayMode) { ++attempts; return true; });
+    CHECK(!outputUnknown && attempts == 3 && !displayNotice);
+    printf("PASS deferred display updates, coalescing, failed switch and locked profile rollback\n");
     primary = savedPrimary;
     cfg = savedCfg;
     writeBytes(ini, contents);
     printf("PASS device handoff, back navigation, custom display bounds and presets\n");
     printf("PASS control capabilities, vibration routing, mixed-case keys, exclusive fallback\n");
-    printf("PASS Auto WinMM selection and profile changes across reconnection\n");
+    printf("PASS Auto raw controller selection and profile changes across reconnection\n");
+    menu::owner = 2;
+    menu::go(menu::ConfirmSlot);
+    pick(2, 0);
+    CHECK(menu::page == menu::Backups && game(0xc57248) == 2);
+    menu::go(menu::ConfirmReset);
+    keys[1] = 1;
+    pick(2, 0, false);
+    CHECK(menu::page == menu::Backups && game(0xc57248) == 4);
+    pick(2, 4);
+    CHECK(menu::page == menu::ConfirmReset);
+    pick(2, 1);
+    CHECK(restoreOnExit && pref(L"Restore", 0) == 1 && menu::page == menu::Backups);
+    pick(2, 4);
+    CHECK(!restoreOnExit && !pref(L"Restore", 0));
+    finishRestore();
+    CHECK(fs::exists(ini));
     auto paths = settingsFiles();
     fs::create_directories(paths[1].parent_path());
     writeBytes(paths[0], "musicFlag\n1\nsoundFlag\n1\nmixSpeed\n48000\nmouseSenseX,mouseSenseY,"
@@ -459,7 +776,9 @@ int main() {
     CHECK(fails(restoreSettings));
     CHECK(!fs::exists(original(0)));
     writeBytes(original(0), first);
-    restoreSettings();
+    scheduleRestore(true);
+    finishRestore();
+    CHECK(!restoreOnExit);
     CHECK(readBytes(paths[0]) == first && readBytes(paths[1]) == readBytes(original(1)) &&
           !fs::exists(ini));
     printf("PASS missing originals, partial failure rollback, one-shot reset and successful recovery\n");
@@ -485,22 +804,27 @@ int main() {
         return *value != 'B';
     };
     CHECK(!changes.apply(partial) && string(buf) == "abc");
+    CHECK(fails([&] {
+        changes.apply([](uintptr_t ptr, const char *value, size_t n) {
+            memcpy((void *)ptr, value, n);
+            return *value != 'B' && *value != 'b';
+        });
+    }));
+    CHECK(string(buf) == "abc");
     buf[1] = 'x';
     CHECK(!changes.valid());
     printf("PASS patch preflight and rollback\n");
-    for (int i = 0; i < 24; ++i)
-        originalMixer[i] = float(i) / 24;
-    auto baseline = originalMixer;
-    auto stereo = plan(true, true);
-    auto normal = plan(true, false);
-    auto start = normal.edits.size();
-    CHECK(stereo.edits.size() == start + 3);
-    auto &begin = stereo.edits[start], &end = stereo.edits[start + 1], &live = stereo.edits[start + 2];
-    CHECK(begin.addr == 0x407992 && end.addr == 0x4079d2 && live.addr == 0x7c36f8);
-    CHECK(begin.after == PatchSet::word((uintptr_t)originalMixer.data()));
-    CHECK(end.after == PatchSet::word((uintptr_t)(originalMixer.data() + 24)));
-    CHECK(live.before == string((const char *)baseline.data(), 96));
-    CHECK(live.after == string((const char *)stereoMix.data(), 96));
-    CHECK(originalMixer == baseline);
-    printf("PASS stereo serializer range and original mixer isolation\n");
+    const float expectedMix[24] = {0.5f, 0, 0.25f, 0.25f, 0, 0.5f, 0.25f, 0.25f};
+    CHECK(!memcmp(stereoMix.data(), expectedMix, sizeof(expectedMix)));
+    for (bool windowed : {true, false}) {
+        auto patches = plan(windowed);
+        const auto &load = patches.edits.back(), &bound = patches.edits[patches.edits.size() - 2];
+        CHECK(load.addr == 0x407eb1 && load.before == string("\xb9\xf8\x36\x7c\x00\xeb\x08", 7));
+        CHECK(load.after == "\x8b\x0d" + PatchSet::word((uintptr_t)&playbackMix) + "\x90");
+        CHECK(bound.addr == 0x408043 && bound.before == string("\x81\xf9\x58\x37\x7c\x00", 6));
+        CHECK(bound.after == string("\x81\xfa\xe4\xc6\xb2\x00", 6));
+        for (auto &edit : patches.edits)
+            CHECK(edit.addr != 0x407992 && edit.addr != 0x4079d2 && edit.addr != 0x7c36f8);
+    }
+    printf("PASS six-channel playback bounds and unmodified mixer settings\n");
 }
