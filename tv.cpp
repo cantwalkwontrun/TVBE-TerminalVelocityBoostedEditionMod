@@ -138,21 +138,9 @@ static void __fastcall frame(void *self, void *, float dt) {
         wchar_t title[96] = {};
         GetWindowTextW(w, title, 96);
         if (!wcscmp(title, L"Terminal Velocity Boosted Edition")) {
-            LONG style = GetWindowLongW(w, GWL_STYLE);
-            RECT actual{};
             MONITORINFO info{sizeof(info)};
-            if (!GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &info))
-                return;
-            auto r = info.rcMonitor;
-            LONG desired = (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP;
-            if (desired == style && GetWindowRect(w, &actual) && EqualRect(&actual, &r)) {
-                framed = w;
-                return;
-            }
-            if (style != desired)
-                SetWindowLongW(w, GWL_STYLE, desired);
-            if (SetWindowPos(w, 0, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                             SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE))
+            if (GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &info) &&
+                ensureBorderless(w, info.rcMonitor))
                 framed = w;
         }
     }

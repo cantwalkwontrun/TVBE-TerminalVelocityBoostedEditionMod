@@ -9,6 +9,28 @@
     } while (false)
 int main() {
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+    // Reproduce a correctly sized popup with a leftover non-client dialog frame.
+    {
+        RECT area{0, 0, 800, 600}, client{};
+        HWND w = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_DLGMODALFRAME, L"STATIC", L"", WS_POPUP,
+                                 0, 0, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        CHECK(w && GetClientRect(w, &client));
+        printf("Before borderless correction: %ld x %ld client for 800 x 600 window\n",
+               client.right, client.bottom);
+        for (int i = 0; i < 3; ++i) {
+            if (i == 1) {
+                SetWindowLongW(w, GWL_STYLE, WS_OVERLAPPEDWINDOW);
+                SetWindowLongW(w, GWL_EXSTYLE, WS_EX_APPWINDOW | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE |
+                                               WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME);
+            }
+            CHECK(ensureBorderless(w, area));
+            CHECK(GetClientRect(w, &client) && EqualRect(&client, &area));
+            CHECK(GetWindowLongW(w, GWL_EXSTYLE) == WS_EX_APPWINDOW);
+            CHECK(!IsWindowVisible(w));
+        }
+        CHECK(DestroyWindow(w));
+        puts("PASS borderless startup, frame recovery and unchanged 800 x 600 client");
+    }
     configured = 1;
     Mapping m;
     Pad p;

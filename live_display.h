@@ -68,6 +68,28 @@ __declspec(naked) static void resetDimensions() {
         ret
     }
 }
+// The game sets WS_EX_DLGMODALFRAME on its windowed path, including borderless startup.
+static LONG borderlessStyle(LONG style) {
+    return (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP;
+}
+static LONG borderlessExStyle(LONG ex) {
+    return ex & ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+}
+static bool ensureBorderless(HWND w, const RECT &rect) {
+    const LONG style = GetWindowLongW(w, GWL_STYLE);
+    const LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
+    const LONG desired = borderlessStyle(style);
+    const LONG desiredEx = borderlessExStyle(ex);
+    RECT actual{};
+    if (style == desired && ex == desiredEx && GetWindowRect(w, &actual) && EqualRect(&actual, &rect))
+        return true;
+    if (style != desired)
+        SetWindowLongW(w, GWL_STYLE, desired);
+    if (ex != desiredEx)
+        SetWindowLongW(w, GWL_EXSTYLE, desiredEx);
+    return SetWindowPos(w, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE) != FALSE;
+}
 #ifndef TVBE_TEST
 static bool resizeGame(HWND w, DisplayMode target) {
     // Build 12219262: same main-window method as the game's Alt+Enter
@@ -99,8 +121,8 @@ static bool resizeGame(HWND w, DisplayMode target) {
     LONG ex = GetWindowLongW(w, GWL_EXSTYLE);
     RECT rect{0, 0, width, height};
     if (target.mode == 2) {
-        style = (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP;
-        ex &= ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+        style = borderlessStyle(style);
+        ex = borderlessExStyle(ex);
         rect = info.rcMonitor;
     } else {
         style = (style & ~WS_POPUP) | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;

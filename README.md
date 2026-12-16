@@ -11,12 +11,41 @@ A single DLL adds dual-stick flight controls, windowed and borderless display mo
 **A fresh install adds one file, `xinput1_3.dll`. No original game files are replaced.** The supported Steam build ships without this DLL in the game folder. TVBE applies its changes in memory and leaves `terminal_velocity.exe` unchanged on disk.
 
 1. Close the game. Make an independent copy of the `Terminal_Velocity_Boosted_Edition` folder in Documents, including your saves.
-2. [Download TVBE 1.0.2](https://github.com/cantwalkwontrun/TVBE/releases/latest/download/TVBE-1.0.2.zip) or [build it yourself](#build-and-test).
+2. [Download TVBE 1.0.3](https://github.com/cantwalkwontrun/TVBE/releases/latest/download/TVBE-1.0.3.zip) or [build it yourself](#build-and-test).
 3. In Steam, right-click the game and choose **Manage → Browse local files**.
 4. Extract **only** `xinput1_3.dll` beside `terminal_velocity.exe`. If prompted to overwrite a file, proceed only if you know it belongs to an earlier TVBE installation. Otherwise, cancel and check for a conflicting mod.
 5. Start the game and open **Options**. Look for **More Graphics**, **Customize Gamepad** and **Saves and Backups**.
 
 Keep the DLL in the game folder. Never put it in a Windows system folder.
+
+## In-game screenshots
+
+Select a screenshot to view it at full size.
+
+<p align="center">
+  <a href="screenshots/graphics.png"><img src="screenshots/graphics.png" width="32%" alt="Borderless mode at 2560 x 1440 with a 240 FPS limit"></a>
+  <a href="screenshots/button-mapping.png"><img src="screenshots/button-mapping.png" width="32%" alt="Gamepad flight buttons and speed controls"></a>
+  <a href="screenshots/saves.png"><img src="screenshots/saves.png" width="32%" alt="Autosave snapshots and restoration options"></a>
+</p>
+
+<details>
+<summary>Show eight more screenshots of display, controller and sound settings</summary>
+
+<p align="center">
+  <a href="screenshots/display.png"><img src="screenshots/display.png" width="24%" alt="Primary display refresh rate and custom window size"></a>
+  <a href="screenshots/gamepad.png"><img src="screenshots/gamepad.png" width="24%" alt="Gamepad selection and pitch inversion"></a>
+  <a href="screenshots/calibration.png"><img src="screenshots/calibration.png" width="24%" alt="Device detection, dead zone and gain"></a>
+  <a href="screenshots/more-buttons.png"><img src="screenshots/more-buttons.png" width="24%" alt="View, radar, pause and menu buttons"></a>
+</p>
+
+<p align="center">
+  <a href="screenshots/low-rate.png"><img src="screenshots/low-rate.png" width="24%" alt="Music and effects at 8,287 Hz"></a>
+  <a href="screenshots/surround.png"><img src="screenshots/surround.png" width="24%" alt="Surround playback at 48,000 Hz"></a>
+  <a href="screenshots/mono.png"><img src="screenshots/mono.png" width="24%" alt="Mono playback"></a>
+  <a href="screenshots/stereo.png"><img src="screenshots/stereo.png" width="24%" alt="Stereo playback"></a>
+</p>
+
+</details>
 
 ## What TVBE adds
 
@@ -93,6 +122,10 @@ Select **Control > Mouse** to use mouse flight controls. In **Customize Mouse**,
 - **Uninstall** — Close the game and remove TVBE's `xinput1_3.dll`. Keep the backup folder until you have verified your saves.
 
 TVBE checks the executable before activating its menu changes. The supported `terminal_velocity.exe` has SHA-256 `33D9FCF67B01EF7673C7E818693DFC207F30164B9EA0156EF5FFF9E0CB8D8585`. Check compatibility after Steam updates. VR, multiplayer and campaign progression fixes are outside this version's scope.
+
+## Changes in 1.0.3
+
+Fixed a thin white border that could remain when starting the game in **Borderless** mode. TVBE now removes the Windows dialog frame at launch and if the game reapplies it during play. Windowed mode keeps its normal frame.
 
 ## Changes in 1.0.2
 
