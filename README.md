@@ -11,7 +11,7 @@ A single DLL adds dual-stick flight controls, windowed and borderless display mo
 **A fresh install adds one file, `xinput1_3.dll`. No original game files are replaced.** The supported Steam build ships without this DLL in the game folder. TVBE applies its changes in memory and leaves `terminal_velocity.exe` unchanged on disk.
 
 1. Close the game. Make an independent copy of the `Terminal_Velocity_Boosted_Edition` folder in Documents, including your saves.
-2. [Download TVBE 1.0.3](https://github.com/cantwalkwontrun/TVBE/releases/latest/download/TVBE-1.0.3.zip) or [build it yourself](#build-and-test).
+2. [Download TVBE 1.0.3](https://github.com/cantwalkwontrun/TVBE-Terminal-Velocity-Boosted-Edition-Mod/releases/latest/download/TVBE-1.0.3.zip) or [build it yourself](#build-and-test).
 3. In Steam, right-click the game and choose **Manage → Browse local files**.
 4. Extract **only** `xinput1_3.dll` beside `terminal_velocity.exe`. If prompted to overwrite a file, proceed only if you know it belongs to an earlier TVBE installation. Otherwise, cancel and check for a conflicting mod.
 5. Start the game and open **Options**. Look for **More Graphics**, **Customize Gamepad** and **Saves and Backups**.
