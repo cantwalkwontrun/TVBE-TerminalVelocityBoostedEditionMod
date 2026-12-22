@@ -1,4 +1,5 @@
 #include <array>
+#include <charconv>
 #include <map>
 #include <sstream>
 #include <atomic>
@@ -56,6 +57,7 @@ static string hashBytes(const string &data) {
     return out.str();
 }
 // Only TVBE's own numeric INI uses this writer. Preserve unrelated sections and comments.
+static mutex profileWriteLock;
 struct Update {
     struct Less {
         bool operator()(const string &a, const string &b) const {
@@ -68,19 +70,20 @@ struct Update {
         auto a = s.find_first_not_of(" \t");
         return a == string::npos ? string() : s.substr(a, s.find_last_not_of(" \t") - a + 1);
     }
+    static string ascii(const wstring &s) {
+        string r;
+        for (wchar_t c : s) {
+            if (c > 127)
+                throw runtime_error("key");
+            r += char(c);
+        }
+        return r;
+    }
     void set(wstring key, int value, wstring sec = L"TVBE") {
-        auto ascii = [](const wstring &s) {
-            string r;
-            for (wchar_t c : s) {
-                if (c > 127)
-                    throw runtime_error("key");
-                r += char(c);
-            }
-            return r;
-        };
         edits[ascii(sec)][ascii(key)] = to_string(value);
     }
     void commit() {
+        lock_guard guard(profileWriteLock);
         string old = fs::exists(ini) ? readBytes(ini) : string();
         if (old.find('\0') != string::npos)
             throw runtime_error("profile encoding");
@@ -132,8 +135,60 @@ struct Update {
             atomicWrite(ini, content);
     }
 };
+// Read one section per load, including a first section after a UTF-8 BOM.
+// TVBE's section and key names are ASCII. Keep the first matching value.
+struct ProfileSection {
+    map<string, optional<int>, Update::Less> values;
+    explicit ProfileSection(const wstring &section = L"TVBE") {
+        string data;
+        {
+            // A reader can otherwise prevent the atomic replacement on Windows.
+            lock_guard guard(profileWriteLock);
+            if (!fs::exists(ini))
+                return;
+            data = readBytes(ini);
+        }
+        if (data.find('\0') != string::npos)
+            throw runtime_error("profile encoding");
+        istringstream in(data.substr(data.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0));
+        const string wanted = Update::ascii(section);
+        string line;
+        bool match = false;
+        while (getline(in, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            auto clean = Update::trimmed(line);
+            if (clean.size() >= 2 && clean.front() == '[' && clean.back() == ']') {
+                auto name = Update::trimmed(clean.substr(1, clean.size()-2));
+                match = !_stricmp(name.c_str(), wanted.c_str());
+            } else if (match) {
+                auto pos = clean.find('=');
+                if (pos == string::npos)
+                    continue;
+                // Reserve even an invalid first entry so a stale duplicate
+                // cannot become active (especially a pending restore).
+                auto [item, inserted] = values.try_emplace(Update::trimmed(clean.substr(0, pos)));
+                if (!inserted)
+                    continue;
+                const auto raw = Update::trimmed(clean.substr(pos + 1));
+                int value;
+                const auto end = raw.data() + raw.size();
+                const auto parsed = from_chars(raw.data(), end, value);
+                if (parsed.ec == errc{} && parsed.ptr == end)
+                    item->second = value;
+            }
+        }
+    }
+    int get(const wstring &key, int fallback) const {
+        auto item = values.find(Update::ascii(key));
+        return item == values.end() ? fallback : item->second.value_or(fallback);
+    }
+};
 static int pref(const wchar_t *key, int def) {
-    return GetPrivateProfileIntW(L"TVBE", key, def, ini.c_str());
+    return ProfileSection().get(key, def);
+}
+static bool restoreRequested() {
+    return pref(L"Restore", 0) == 1;
 }
 static void setpref(const wchar_t *key, int value) {
     Update u;

@@ -46,9 +46,9 @@ struct Primary {
         });
     }
     int index(Output o, bool full = false) const {
-        const auto &modes = full ? exclusive : this->modes;
-        auto i = find(modes.begin(), modes.end(), o);
-        return i == modes.end() ? 0 : 1 + int(i - modes.begin());
+        const auto &choices = full ? exclusive : modes;
+        auto i = find(choices.begin(), choices.end(), o);
+        return i == choices.end() ? 0 : 1 + int(i - choices.begin());
     }
 } primary;
 static constexpr array<int, 6> mixRates{8287, 11025, 16537, 22050, 44100, 48000};
@@ -65,12 +65,13 @@ struct Preferences {
         Output desktop = primary.size;
         int limit = clamp(primary.hz, 30, 240);
 
-        Preferences settings{clamp(pref(L"Mode", 2), 0, 2),
-                             clamp(pref(L"FPS", limit), 30, 240),
-                             {pref(L"Width", desktop.width), pref(L"Height", desktop.height)},
-                             bool(pref(L"Stick", 1)),
-                             clamp(pref(L"Playback", pref(L"Stereo", 0) ? 1 : 2), 0, 2),
-                             mixRates[rateIndex(pref(L"MixRate", 48000))]};
+        const ProfileSection profile;
+        Preferences settings{clamp(profile.get(L"Mode", 2), 0, 2),
+                             clamp(profile.get(L"FPS", limit), 30, 240),
+                             {profile.get(L"Width", desktop.width), profile.get(L"Height", desktop.height)},
+                             bool(profile.get(L"Stick", 1)),
+                             clamp(profile.get(L"Playback", profile.get(L"Stereo", 0) ? 1 : 2), 0, 2),
+                             mixRates[rateIndex(profile.get(L"MixRate", 48000))]};
         settings.validateDisplay();
         return settings;
     }
@@ -86,12 +87,7 @@ struct Preferences {
                    resolution.height < min(360, primary.size.height))
             resolution = primary.size;
     }
-    void persist(Update &u, bool displayEdit) const {
-        if (displayEdit) {
-            u.set(L"Mode", mode);
-            u.set(L"Width", resolution.width);
-            u.set(L"Height", resolution.height);
-        }
+    void persist(Update &u) const {
         u.set(L"FPS", limit);
         u.set(L"Stick", pad);
         u.set(L"Playback", playback);
@@ -101,4 +97,4 @@ struct Preferences {
 };
 static Preferences cfg;
 
-static bool exclusiveSession;
+static atomic<bool> exclusiveSession;

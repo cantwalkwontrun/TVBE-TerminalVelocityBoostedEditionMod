@@ -11,7 +11,7 @@ A single DLL adds dual-stick flight controls, windowed and borderless display mo
 **A fresh install adds one file, `xinput1_3.dll`. No original game files are replaced.** The supported Steam build ships without this DLL in the game folder. TVBE applies its changes in memory and leaves `terminal_velocity.exe` unchanged on disk.
 
 1. Close the game. Make an independent copy of the `Terminal_Velocity_Boosted_Edition` folder in Documents, including your saves.
-2. [Download TVBE 1.0.3](https://github.com/cantwalkwontrun/TVBE-TerminalVelocityBoostedEditionMod/releases/latest/download/TVBE-1.0.3.zip) or [build it yourself](#build-and-test).
+2. [Download the TVBE ZIP from the latest published release](https://github.com/cantwalkwontrun/TVBE-TerminalVelocityBoostedEditionMod/releases/latest) or [build it yourself](#build-and-test).
 3. In Steam, right-click the game and choose **Manage → Browse local files**.
 4. Extract **only** `xinput1_3.dll` beside `terminal_velocity.exe`. If prompted to overwrite a file, proceed only if you know it belongs to an earlier TVBE installation. Otherwise, cancel and check for a conflicting mod.
 5. Start the game and open **Options**. Look for **More Graphics**, **Customize Gamepad** and **Saves and Backups**.
@@ -102,6 +102,7 @@ TVBE checks the observed 124,517-byte save format and verifies SHA-256 records o
 | Location | Contents |
 | --- | --- |
 | `%LOCALAPPDATA%\TVBE\profile.ini` | TVBE settings and controller profiles |
+| `%LOCALAPPDATA%\TVBE\last-mission.txt` | Local diagnostic for the last single-player mission exit, including level, shield and game-over state |
 | `%LOCALAPPDATA%\TVBE\Backups` | Save and configuration snapshots |
 | `%LOCALAPPDATA%\TVBE\Quarantine` | Original bytes of malformed slots preserved before replacement |
 
@@ -121,7 +122,15 @@ Select **Control > Mouse** to use mouse flight controls. In **Customize Mouse**,
 - **Restore Settings** — Select this in **Saves and Backups** and confirm **Restore on exit**. Keep playing or choose **Cancel restore** before quitting. On normal exit, TVBE backs up your current settings, restores the verified original configuration files and retires the TVBE profile. This removes custom mappings from active use. An interrupted exit can leave a pending request for the next launch. TVBE rolls back an interrupted file restore at startup. On older installations the initial hashes record the files available at upgrade.
 - **Uninstall** — Close the game and remove TVBE's `xinput1_3.dll`. Keep the backup folder until you have verified your saves.
 
-TVBE checks the executable before activating its menu changes. The supported `terminal_velocity.exe` has SHA-256 `33D9FCF67B01EF7673C7E818693DFC207F30164B9EA0156EF5FFF9E0CB8D8585`. Check compatibility after Steam updates. VR, multiplayer and campaign progression fixes are outside this version's scope.
+TVBE checks the executable before activating its menu changes. The supported `terminal_velocity.exe` has SHA-256 `33D9FCF67B01EF7673C7E818693DFC207F30164B9EA0156EF5FFF9E0CB8D8585`. Check compatibility after Steam updates. VR and multiplayer remain outside this version's scope.
+
+## Changes in 1.1.0
+
+- Press **F2** to save or **F3** to restore in single-player flight. Click a slot to select it. A simultaneous arrow key no longer moves the selection to a different slot.
+- Tunnel checkpoints use slot zero and preserve your selected named save for **F9**. Loading checks shield, destruction and weapon state. Saving is blocked while the ship is destroyed. These changes cannot reconstruct missing data in old saves.
+- Absolute mouse steering follows the visible play area. Relative mode limits large movements, and loading resets steering input. Assign **Menu (Esc)** to a controller button to open the pause menu in flight.
+- The cockpit bar and pause menu scale with the game view. Narrow windows fit the menu and its pointer targets together. Borderless mode applies during startup. Rapid display changes keep your next choice pending while the current change is tested.
+- **Keep 30** leaves unnumbered backups alone because their age cannot be established reliably. Profiles support UTF-8 with or without a byte order mark.
 
 ## Changes in 1.0.3
 
@@ -151,9 +160,11 @@ Install Visual Studio with Desktop development with C++ and the Windows SDK with
 ```bat
 build.cmd
 checks.cmd
+rem Optional read-only executable and patch checks
+checks.cmd "D:\SteamLibrary\steamapps\common\Terminal_Velocity_Boosted_Edition\terminal_velocity.exe"
 ```
 
-The build produces `xinput1_3.dll`. The checks use simulated controller state, test menu memory, temporary files and the local display adapter. They cover controller routing, axis inversion, display fallback, backup integrity, interrupted restores, patch rollback and mixer isolation. Physical controllers, live flight timing and speaker output require separate in-game checks.
+The build produces `xinput1_3.dll`. The checks use simulated controller state, test menu memory, temporary files and the local display adapter. They cover save slots, mission state, mouse input, HUD scaling, controller routing, axis inversion, display fallback, backup integrity, interrupted restores, patch rollback and mixer isolation. Physical controllers, live flight timing and speaker output require separate in-game checks.
 
 ## Credits
 

@@ -49,19 +49,12 @@ static WORD menuKeys(const Pad &p, const Mapping &m) {
         k |= XINPUT_GAMEPAD_DPAD_RIGHT;
     return k;
 }
-static void pollControllers(bool active) {
-    if (!active) {
-        connectedLast = false;
-        publish({});
-        return;
-    }
-    auto primaryInput = sample(selectedDevice);
+static void routeControllers(const Pad &primaryInput, const Pad &pad) {
     refreshMapping(primaryInput);
     if (selectedDevice < 4) {
         publish(primaryInput);
         return;
     }
-    const auto pad = backupGamepad();
     int fallback = pad.id == lastXbox ? lastXbox : -1;
     if (pad.connected && backupMapping.device != fallback)
         profile(backupMapping, fallback, false);
@@ -70,6 +63,15 @@ static void pollControllers(bool active) {
         return;
     }
     publish(primaryInput, pad.connected ? menuKeys(pad, backupMapping) : 0);
+}
+static void pollControllers(bool active) {
+    if (!active) {
+        connectedLast = false;
+        publish({});
+        return;
+    }
+    auto primaryInput = sample(selectedDevice);
+    routeControllers(primaryInput, selectedDevice >= 4 ? backupGamepad() : Pad{});
 }
 extern "C" DWORD WINAPI TVState(DWORD i, XINPUT_STATE *s) {
     if (i || !s || !InterlockedCompareExchange(&configured, 0, 0))
@@ -86,7 +88,7 @@ extern "C" DWORD WINAPI TVState(DWORD i, XINPUT_STATE *s) {
     XINPUT_STATE out{};
 
     // Only menu navigation uses the engine's translated controller state.
-    if (!game(0xc340e8) || game(0xc2024c) || game(0xbf7b40) || game(0x7c7514) == 200)
+    if (!game(gameaddr::flightActive) || game(gameaddr::paused) || game(gameaddr::playback) || game(gameaddr::canvasHeight) == 200)
         out.Gamepad.wButtons = extra ? extra : menuKeys(p, m);
     AcquireSRWLockExclusive(&packetLock);
     if (!packetConnected || out.Gamepad.wButtons != previousKeys) {
@@ -118,12 +120,28 @@ static void originalButtons() {
     reinterpret_cast<void(__cdecl *)()>(0x424cf0)();
 #endif
 }
+// The two native yes/no prompts normally dismiss on the first queued character.
+// Keep the game's own message pump and honour its zero (shutdown) return.
+template <class Read> static char confirmation(Read read) {
+    for (;;) {
+        char c = read();
+        if (c == 'Y' || c == 'y')
+            return 'Y';
+        if (!c || c == 'N' || c == 'n' || c == 27 || c == 13)
+            return 'N';
+    }
+}
+static char readConfirmation() {
+    return confirmation(reinterpret_cast<char(__cdecl *)()>(0x404fc0));
+}
 static void buttons() {
+    static int armedMenu;
     static uint64_t previous;
     static int previousDevice = -1;
     static ControllerCaps previousHardware;
     if (!InterlockedCompareExchange(&configured, 0, 0)) {
         previous = 0;
+        armedMenu = 0;
         originalButtons();
         return;
     }
@@ -132,10 +150,12 @@ static void buttons() {
     if (p.id != previousDevice || p.hardware != previousHardware) {
         previousHardware = p.hardware;
         previous = 0;
+        armedMenu = 0;
         previousDevice = p.id;
     }
-    if (!p.connected || game(0xc2024c) || game(0xbf7b40)) {
-        previous = 0;
+    if (!p.connected || game(gameaddr::paused) || game(gameaddr::playback)) {
+        previous = p.connected ? p.buttons : 0;
+        armedMenu = 0;
         game(0xc20340) = 0;
     } else {
         // Native order is fire, weapon, accelerate, decelerate, cycle, view, radar.
@@ -148,8 +168,18 @@ static void buttons() {
         }
         game(0xc20340) = held;
         int pause = m.btn[7];
-        if (p.down(pause) && !(previous & (1ull << (pause - 1))) && game(0xc34024))
-            reinterpret_cast<unsigned char *>(game(0xc34024))[0x19] = 1;
+        if (p.down(pause) && !(previous & (1ull << (pause - 1))) && game(gameaddr::keys))
+            reinterpret_cast<unsigned char *>(game(gameaddr::keys))[0x19] = 1;
+        int menuButton = m.btn[10];
+        if (!game(gameaddr::flightActive) || !menuButton || !game(gameaddr::keys))
+            armedMenu = 0;
+        else if (!p.down(menuButton))
+            armedMenu = menuButton;
+        else {
+            if (armedMenu == menuButton)
+                reinterpret_cast<unsigned char *>(game(gameaddr::keys))[1] = 1;
+            armedMenu = 0;
+        }
         previous = p.buttons;
     }
     originalButtons();
@@ -213,7 +243,7 @@ static void fly() {
     }
     Mapping m;
     Pad p = current(&m);
-    if (!p.connected || game(0xc2024c) || game(0xbf7b40)) {
+    if (!p.connected || game(gameaddr::paused) || game(gameaddr::playback)) {
         throttle = {};
         reinterpret_cast<void(__cdecl *)()>(0x438070)();
         return;

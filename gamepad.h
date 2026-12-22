@@ -12,15 +12,18 @@ struct Mapping {
     bool supports(int axis) const {
         return !axis || (axis >= 1 && axis <= 6 && (availableAxes & (1u << axis)));
     }
+    bool menuTrigger(int axis) const {
+        return device < 4 && axis >= 5 && axis <= 6 && btn[10] == axis + 10;
+    }
     void cycleAxis(int action, int dir) {
         int &a = axes[action];
         do {
             a = (a + dir + 7) % 7;
-        } while (!supports(a));
+        } while (!supports(a) || menuTrigger(a));
     }
     int device = -1, dz = 12, gain = 100;
     int axes[4] = {1, 2, 3, 4}, invert[4] = {};
-    int btn[10] = {16, 3, 6, 1, 2, 4, 7, 8, 1, 2};
+    int btn[11] = {16, 3, 6, 1, 2, 4, 7, 8, 1, 2, 0};
 };
 struct Pad {
     ControllerCaps hardware{};
@@ -108,18 +111,39 @@ struct DevicePoll {
             } else
                 indices[count++] = i;
         }
-        if (!padCount)
-            return;
-        XINPUT_STATE state{};
-        for (DWORD i = 0; i < 4; ++i)
-            if (XInputGetState(i, &state) == ERROR_SUCCESS)
-                return;
-        for (unsigned i = 0; i < padCount && count < 16; ++i)
-            indices[count++] = pads[i];
+        if (padCount && !hasXbox())
+            for (unsigned i = 0; i < padCount && count < 16; ++i)
+                indices[count++] = pads[i];
+    }
+    // Cache both missing and connected slots for this poll only. Raw-device
+    // filtering must use the same snapshot as the menu's XInput list.
+    array<optional<Pad>, 4> xbox{};
+    bool hasXbox() {
+        Pad p;
+        for (int id = 0; id < 4; ++id)
+            if (read(id, p))
+                return true;
+        return false;
     }
     bool read(int id, Pad &p) {
         if (id < 0 || id >= 20)
             return false;
+        if (id < 4) {
+            auto &entry = xbox[id];
+            if (!entry) {
+                entry.emplace();
+                if (!readDevice(id, *entry))
+                    *entry = {};
+            }
+            if (!entry->connected)
+                return false;
+            p = *entry;
+            return true;
+        }
+        return readDevice(id, p);
+    }
+private:
+    bool readDevice(int id, Pad &p) {
 #ifdef TVBE_TEST
         if (mockPoll)
             return mockPoll(id, p);
@@ -225,7 +249,7 @@ static int scaled(const Mapping &m, const Pad &p, int action) {
 }
 static bool allowedButton(const Mapping &m, int action, int b) {
     if (!b)
-        return action < 8;
+        return action < 8 || action == 10;
     bool direction = m.device >= 4 ? b >= 33 : b >= 11 && b <= 14;
     if (b < 1 || b > 36)
         return false;
@@ -233,6 +257,17 @@ static bool allowedButton(const Mapping &m, int action, int b) {
         return action < 7 && (m.device < 4 || m.pov);
     if (b > m.buttonCount)
         return false;
+    if (action == 10) {
+        // Escape can leave a mission. Never share it with a flight or menu button.
+        if (m.device < 4 && (b == 15 || b == 16))
+            for (int axis : m.axes)
+                if (axis == b - 10)
+                    return false;
+        for (int i = 0; i < 10; ++i)
+            if (m.btn[i] == b)
+                return false;
+        return true;
+    }
     if (action >= 8)
         return b != m.btn[7];
     if (action == 7)
@@ -261,14 +296,16 @@ static void normalizeMapping(Mapping &m) {
         if (!allowedButton(m, 7, m.btn[7]))
             m.btn[7] = 0;
     }
+    if (!allowedButton(m, 10, m.btn[10]))
+        m.btn[10] = 0;
 }
 static void nextButton(Mapping &m, int action, int direction) {
     int old = m.btn[action], candidate = old;
     for (int count = 0; count < 37; count++) {
         candidate = (candidate + direction + 37) % 37;
-        if (!allowedButton(m, action, candidate))
+        if (!allowedButton(m, action, candidate) || (action != 10 && candidate && candidate == m.btn[10]))
             continue;
-        if (action >= 8 && m.btn[17 - action] == candidate) {
+        if ((action == 8 || action == 9) && m.btn[17 - action] == candidate) {
             if (!old)
                 continue;
             m.btn[17 - action] = old;
@@ -304,13 +341,16 @@ static void profile(Mapping &cfg, int id, bool write, Update *batch = nullptr) {
     wstring sec = section(id);
     Mapping m = write ? cfg : defaults(id);
     m.device = id;
+    optional<ProfileSection> stored;
     if (write)
         normalizeMapping(m);
+    else
+        stored.emplace(sec);
     auto field = [&](wstring key, int &v, int high, int low = 0) {
         if (write) {
             u.set(key, v, sec);
         } else
-            v = clamp(int(GetPrivateProfileIntW(sec.c_str(), key.c_str(), v, ini.c_str())), low, high);
+            v = clamp(stored->get(key, v), low, high);
     };
     field(L"DeadZone", m.dz, 45);
     field(L"Gain", m.gain, 200, 25);
@@ -318,7 +358,7 @@ static void profile(Mapping &cfg, int id, bool write, Update *batch = nullptr) {
         field(L"Axis" + to_wstring(i), m.axes[i], 6);
         field(L"Invert" + to_wstring(i), m.invert[i], 1);
     }
-    for (int i = 0; i < 10; i++)
+    for (int i = 0; i < int(size(m.btn)); i++)
         field(L"Button" + to_wstring(i), m.btn[i], id >= 4 ? 36 : 16);
     if (!write)
         normalizeMapping(m);

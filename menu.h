@@ -31,14 +31,25 @@ static void scan() {
     reconnect();
     devices = {-1};
     DevicePoll poll;
-    for (int i = 0; i < 20; i++) {
-        Pad p;
-        if (poll.read(i, p) || i == selectedDevice)
+    array<Pad,20> found{};
+    for (int i = 0; i < int(found.size()); i++) {
+        bool online = poll.read(i, found[i]);
+        if (online || i == selectedDevice)
             devices.push_back(i);
+        if (online && selectedDevice < 0 && autoSlot < 0)
+            autoSlot = i;
     }
-    loadSelected();
-    if (analogue)
-        pollControllers(true);
+    int id = selectedDevice < 0 ? autoSlot : selectedDevice;
+    const Pad chosen = id >= 0 ? found[id] : Pad{};
+    loadSelected(chosen);
+    if (analogue) {
+        if (selectedDevice >= 4) {
+            for (int i = 0; i < 4; ++i)
+                if (found[i].connected && (backupSlot < 0 || i == lastXbox))
+                    backupSlot = i;
+        }
+        routeControllers(chosen, backupSlot >= 0 ? found[backupSlot] : Pad{});
+    }
 }
 static void backups() {
     lock_guard<mutex> guard(backupLock);
@@ -73,11 +84,11 @@ static void __cdecl renderMouse() {
 #ifndef TVBE_TEST
     reinterpret_cast<void(__cdecl *)()>(0x42a3d0)();
 #endif
-    mouseChoice(game(0xc57248), reinterpret_cast<unsigned char *>(game(0xc34024)));
+    mouseChoice(game(0xc57248), reinterpret_cast<unsigned char *>(game(gameaddr::keys)));
 }
 static void draw() {
     int id = game(0xc57240), &sel = game(0xc57248);
-    auto key = (unsigned char *)game(0xc34024);
+    auto key = (unsigned char *)game(gameaddr::keys);
 #ifdef TVBE_TEST
     auto native = []() {};
 #else
@@ -110,9 +121,28 @@ static void draw() {
         m = usingBackup ? backupMapping : padCfg;
         identity = usingBackup ? section(m.device) : activeSection;
     }
-    Preferences cfg = ::cfg;
+    // A pending edit belongs to the profile shown on the previous frame.
+    // Discard it on handoff, but allow rescan, device selection and navigation.
+    static wstring editing;
+    const bool nested = page == Axes || page == Invert || page == Buttons || page == MoreButtons;
+    const bool handoff = id == 5 && !editing.empty() && editing != identity;
+    if (handoff && nested)
+        go(Controller);
+    if (handoff)
+        status = usingBackup ? "Using gamepad" : "Device changed";
+    if (id == 5)
+        editing = identity;
+    else
+        editing.clear();
+    Preferences draft;
+    const char *notice;
+    {
+        lock_guard guard(displayLock);
+        draft = cfg;
+        notice = displayNotice;
+    }
     if (id == 4)
-        cfg.validateDisplay();
+        draft.validateDisplay();
     bool switching = false;
     static string rows[7], title;
     title = (char *)game(0xc57200);
@@ -122,7 +152,7 @@ static void draw() {
     static const char *modes[] = {"Windowed", "Fullscreen", "Borderless"};
     static const char *labels[] = {"Turn", "Pitch", "Roll", "Throttle"};
     static const char *actions[] = {"Fire", "Weapon", "Next weapon", "Speed up", "Slow down",
-                                    "View", "Radar",  "Pause",       "Confirm",  "Back"};
+                                    "View", "Radar",  "Pause",       "Confirm",  "Back", "Menu (Esc)"};
     static const char *sticks[] = {"Off", "Left X", "Left Y", "Right X", "Right Y", "LT", "RT"};
     static const char *joy[] = {"Off", "Axis 1", "Axis 2", "Axis 3", "Axis 4", "Axis 5", "Axis 6"};
     static const char *inv[] = {"Invert X", "Invert Y", "Invert roll", "Invert speed"};
@@ -135,20 +165,20 @@ static void draw() {
             break;
         case 3:
             count = 6;
-            rows[2] = "Music Freq : " + to_string(cfg.rate);
-            rows[3] = string("Playback : ") + (cfg.playback == 0 ? "Mono" : cfg.playback == 1 ? "Stereo" : "Surround");
+            rows[2] = "Music Freq : " + to_string(draft.rate);
+            rows[3] = string("Playback : ") + (draft.playback == 0 ? "Mono" : draft.playback == 1 ? "Stereo" : "Surround");
             break;
         case 4:
-            rows[0] = string("Mode : ") + modes[cfg.mode];
-            rows[1] = "Size : " + dims(cfg.resolution);
-            rows[2] = "FPS limit : " + to_string(cfg.limit);
+            rows[0] = string("Mode : ") + modes[draft.mode];
+            rows[1] = "Size : " + dims(draft.resolution);
+            rows[2] = "FPS limit : " + to_string(draft.limit);
             rows[3] = game(0x7c7508) ? "Texture : High" : "Texture : Low";
             rows[4] = game(0xc340b0) ? "Render : SVGA" : "Render : VGA";
             rows[6] = "More Graphics";
             break;
         case 5:
             count = 6;
-            if (cfg.pad) {
+            if (draft.pad) {
                 rows[0] = device >= 4 ? "Control : Joystick" : "Control : Gamepad";
                 rows[1] = "Invert Y : " + on(m.invert[1]);
             }
@@ -164,8 +194,8 @@ static void draw() {
     } else if (page == Custom) {
         title = "Window Size";
         count = 4;
-        rows[0] = "Width : " + to_string(cfg.resolution.width);
-        rows[1] = "Height : " + to_string(cfg.resolution.height);
+        rows[0] = "Width : " + to_string(draft.resolution.width);
+        rows[1] = "Height : " + to_string(draft.resolution.height);
         rows[2] = "Desktop Size";
         rows[3] = "Back";
     } else if (page == Controller) {
@@ -194,12 +224,12 @@ static void draw() {
         rows[4] = "Back";
     } else if (page == Buttons || page == MoreButtons) {
         title = "Button Mapping";
-        count = 6;
-        for (int i = 0; i < 5; i++) {
+        count = page == Buttons ? 6 : 7;
+        for (int i = 0; i < count - 1; i++) {
             int n = i + (page == Buttons ? 0 : 5);
             rows[i] = string(actions[n]) + " : " + binding(m.btn[n], m.device);
         }
-        rows[5] = page == Buttons ? "More Buttons" : "Back";
+        rows[count - 1] = page == Buttons ? "More Buttons" : "Back";
     } else if (page == Backups) {
         title = (backupError || settingsError) ? "Backup error" : "Saves and Backups";
         count = 7;
@@ -219,10 +249,13 @@ static void draw() {
         rows[0] = "Cancel";
         rows[1] = "Confirm";
     }
-    if ((page == Native || page == Controller) && id == 5 && cfg.pad && device >= 4 && !online)
+    if (id == 5 && page != Backups && draft.pad && device >= 4 && !online) {
         title = usingBackup ? "Using gamepad" : "Joystick offline";
-    if (id == 4 && displayNotice)
-        title = displayNotice;
+        if (status == "Scan complete")
+            status.clear();
+    }
+    if (id == 4 && notice)
+        title = notice;
     if (!status.empty())
         title = status;
     game(0xc57200) = int(title.c_str());
@@ -252,6 +285,12 @@ static void draw() {
             go(Native, id == 5 ? 3 : 6);
         return;
     }
+    const bool editsProfile = nested || (page == Native && draft.pad && sel == 1) ||
+                              (page == Controller && (sel == 2 || sel == 3 || sel == 6));
+    if (handoff && editsProfile) {
+        key[0x1c] = key[0x39] = key[0x4b] = key[0x4d] = 0;
+        return;
+    }
     bool enter = key[0x1c] != 0;
     int d = key[0x4b] ? -1 : key[0x4d] || enter ? 1 : 0;
     if (!d)
@@ -262,7 +301,7 @@ static void draw() {
     }
     if ((page == Native && id == 3 && sel != 2 && sel != 3) ||
         (page == Native && id == 4 && (sel == 4 || sel == 5)) ||
-        (page == Native && id == 5 && (sel == 5 || (sel == 1 && !cfg.pad))) ||
+        (page == Native && id == 5 && (sel == 5 || (sel == 1 && !draft.pad))) ||
         (page == Detail && sel < 3)) {
         // These rows are handled by the native code immediately after draw.
         if (!enter) {
@@ -278,7 +317,7 @@ static void draw() {
         return;
     }
     if (page == Native && ((id == 2 && sel < 6) ||
-        (id == 5 && !(sel == 0 || sel == 3 || (sel == 1 && cfg.pad)))))
+        (id == 5 && !(sel == 0 || sel == 3 || (sel == 1 && draft.pad)))))
         return;
     key[0x1c] = key[0x39] = key[0x4b] = key[0x4d] = 0;
     status.clear();
@@ -291,9 +330,9 @@ static void draw() {
         }
         if (id == 3) {
             if (sel == 2)
-                cfg.rate = mixRates[wrap(rateIndex(cfg.rate) + d, int(mixRates.size()))];
+                draft.rate = mixRates[wrap(rateIndex(draft.rate) + d, int(mixRates.size()))];
             else
-                cfg.playback = wrap(cfg.playback + d, 3);
+                draft.playback = wrap(draft.playback + d, 3);
         }
         if (id == 4) {
             if (sel == 6) {
@@ -301,28 +340,29 @@ static void draw() {
                 return;
             }
             if (sel == 0) {
-                cfg.mode = wrap(cfg.mode + d, 3);
-                if (cfg.mode == 1 && primary.exclusive.empty())
-                    cfg.mode = wrap(cfg.mode + d, 3);
-                cfg.validateDisplay();
+                draft.mode = wrap(draft.mode + d, 3);
+                if (draft.mode == 1 && primary.exclusive.empty())
+                    draft.mode = wrap(draft.mode + d, 3);
+                draft.validateDisplay();
             } else if (sel == 1) {
-                if (cfg.mode == 2)
-                    cfg.mode = 0;
-                const auto &sizes = cfg.mode == 1 ? primary.exclusive : primary.modes;
-                int n = primary.index(cfg.resolution, cfg.mode == 1);
+                if (draft.mode == 2)
+                    draft.mode = 0;
+                const auto &sizes = draft.mode == 1 ? primary.exclusive : primary.modes;
+                int n = primary.index(draft.resolution, draft.mode == 1);
                 int next = n ? n - 1 + d : (d > 0 ? 0 : -1);
-                cfg.resolution = sizes[wrap(next, int(sizes.size()))];
+                draft.resolution = sizes[wrap(next, int(sizes.size()))];
             } else if (sel == 2) {
-                cfg.limit += d * (enter ? 5 : 1);
-                if (cfg.limit > 240)
-                    cfg.limit = 30;
-                if (cfg.limit < 30)
-                    cfg.limit = 240;
+                draft.limit += d * (enter ? 5 : 1);
+                if (draft.limit > 240)
+                    draft.limit = 30;
+                if (draft.limit < 30)
+                    draft.limit = 240;
             }
         }
         if (id == 5) {
             if (sel == 3) {
                 scan();
+                editing.clear(); // Opening the editor accepts the newly scanned profile.
                 go(Controller);
                 return;
             }
@@ -330,9 +370,9 @@ static void draw() {
                 m.invert[1] ^= 1;
                 mapping = true;
             } else {
-                kind = cfg.pad ? (device >= 4 ? 2 : 3) : game(0xc340fc) ? 1 : 0;
+                kind = draft.pad ? (device >= 4 ? 2 : 3) : game(gameaddr::mouseEnabled) ? 1 : 0;
                 kind = wrap(kind + d, 4);
-                cfg.pad = kind >= 2;
+                draft.pad = kind >= 2;
                 if (kind == 2 && device < 4) {
                     device = clamp(pref(L"LastJoy", 4), 4, 19);
                     switching = true;
@@ -358,24 +398,24 @@ static void draw() {
             return;
         }
         if (sel == 3) {
-            cfg.limit = clamp(primary.hz, 30, 240);
-            if (cfg.mode == 1 && !primary.index(output, true))
-                cfg.mode = 2;
-            cfg.resolution = output;
+            draft.limit = clamp(primary.hz, 30, 240);
+            if (draft.mode == 1 && !primary.index(output, true))
+                draft.mode = 2;
+            draft.resolution = output;
         }
         if (sel == 5) {
-            cfg.mode = 2;
-            cfg.limit = clamp(primary.hz, 30, 240);
-            cfg.resolution = output;
+            draft.mode = 2;
+            draft.limit = clamp(primary.hz, 30, 240);
+            draft.resolution = output;
         }
     } else if (page == Custom) {
         if (sel == 3) {
             go(Detail, 4);
             return;
         }
-        cfg.mode = 0;
+        draft.mode = 0;
         if (sel == 2)
-            cfg.resolution = output;
+            draft.resolution = output;
         else {
             // An exclusive mode can exceed the desktop in both dimensions.
             auto adjust = [&](int value, int low, int high, bool selected) {
@@ -383,12 +423,13 @@ static void draw() {
                 value = clamp(value, low, high);
                 return selected ? clamp(value + d * (enter ? 10 : 1), low, high) : value;
             };
-            cfg.resolution.width = adjust(cfg.resolution.width, 640, output.width, sel == 0);
-            cfg.resolution.height = adjust(cfg.resolution.height, 360, output.height, sel == 1);
+            draft.resolution.width = adjust(draft.resolution.width, 640, output.width, sel == 0);
+            draft.resolution.height = adjust(draft.resolution.height, 360, output.height, sel == 1);
         }
     } else if (page == Controller) {
         if (sel == 1) {
             scan();
+            editing.clear();
             status = "Scan complete";
             return;
         }
@@ -401,7 +442,7 @@ static void draw() {
                 return;
             int i = int(find(devices.begin(), devices.end(), device) - devices.begin());
             device = devices[wrap(i + d, int(devices.size()))];
-            cfg.pad = true;
+            draft.pad = true;
             kind = device >= 4 ? 2 : 3;
             switching = true;
         }
@@ -432,7 +473,7 @@ static void draw() {
             m.invert[sel] ^= 1;
         mapping = true;
     } else if (page == Buttons || page == MoreButtons) {
-        if (sel == 5) {
+        if (sel == (page == Buttons ? 5 : 6)) {
             if (page == Buttons)
                 go(MoreButtons);
             else
@@ -495,6 +536,13 @@ static void draw() {
     Update u;
     if (mapping) {
         lock_guard<mutex> guard(deviceLock);
+        if (!analogue && m.device >= 4 && connectedLast) {
+            // The frame loop doesn't poll while keyboard or mouse is selected.
+            // Reject a stale edit if the stick vanished or was replaced.
+            Pad observed;
+            if (!DevicePoll{}.read(m.device, observed) || observed.hardware != padCfg.hardware)
+                connectedLast = false;
+        }
         bool same = usingBackup ? !connectedLast && current().connected && backupMapping.device == m.device
                                 : identity == activeSection && m.hardware == padCfg.hardware &&
                                   (m.device < 4 || (connectedLast && section(m.device) == identity));
@@ -510,18 +558,26 @@ static void draw() {
             u.set(device >= 4 ? L"LastJoy" : L"LastPad", device);
     }
     bool displayEdit = id == 4 && !(page == Native && sel == 2);
-    cfg.persist(u, false);
-    u.commit();
-    ::cfg = cfg;
-    if (displayEdit)
-        queueDisplay(GetTickCount64());
+    {
+        lock_guard guard(displayLock);
+        draft.persist(u);
+        u.commit();
+        if (!displayEdit) {
+            draft.mode = cfg.mode;
+            draft.resolution = cfg.resolution;
+        }
+        cfg = draft;
+        if (displayEdit)
+            queueDisplay(GetTickCount64());
+    }
     if (kind != -1) {
-        game(0xc340fc) = kind == 1;
+        game(gameaddr::mouseEnabled) = kind == 1;
         game(0xc34048) = 0; // TVBE reads both controller modes.
     }
     {
         lock_guard<mutex> guard(deviceLock);
         if (switching) {
+            editing.clear(); // Explicit device changes are intentional.
             selectedDevice = device;
             reconnect();
             loadSelected();
@@ -529,7 +585,7 @@ static void draw() {
             backupMapping = m;
         else if (mapping && identity == activeSection)
             padCfg = m;
-        activate(cfg);
+        activate(draft);
     }
 }
 static void __cdecl render() {

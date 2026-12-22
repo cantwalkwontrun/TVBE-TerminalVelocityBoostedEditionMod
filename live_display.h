@@ -8,10 +8,16 @@ struct DisplayMode {
 static DisplayMode selectedDisplay() { return {cfg.mode, cfg.resolution}; }
 static DisplayMode activeDisplay{};
 static bool outputUnknown;
+// Menu edits and renderer acknowledgements share this lock. Never hold
+// it across a device reset, which may pump messages or block for a frame.
+static mutex displayLock;
+static atomic<bool> applyingDisplay;
+static uint64_t displayGeneration;
 static ULONGLONG displayDue;
 static const char *displayNotice;
 static void queueDisplay(ULONGLONG now) {
     displayNotice = nullptr;
+    ++displayGeneration;
     displayDue = now + 400;
 }
 static void recordDisplay(DisplayMode target) {
@@ -23,35 +29,53 @@ static void recordDisplay(DisplayMode target) {
 }
 template<class Switch>
 static void applyDisplay(ULONGLONG now, Switch changeMode) {
-    if (!displayDue || now < displayDue)
+    unique_lock guard(displayLock);
+    if (applyingDisplay || !displayDue || now < displayDue)
         return;
+    // Reset can pump messages. Keep requests queued during reset and rollback,
+    // even if the renderer re-enters before the outer call saves its result.
+    struct ResetScope {
+        ResetScope() { applyingDisplay = true; }
+        ~ResetScope() { applyingDisplay = false; }
+    } scope;
     displayDue = 0;
-    auto target = selectedDisplay();
+    const auto generation = displayGeneration;
+    const auto target = selectedDisplay();
     const auto previous = activeDisplay;
-    bool changed = outputUnknown || target != previous;
-    bool success = !changed || changeMode(target);
+    const bool changed = outputUnknown || target != previous;
+    guard.unlock();
+    const bool success = !changed || changeMode(target);
+    guard.lock();
     if (success) {
         try {
+            // Persist only the validated output. A later request may already
+            // be queued, and audio or controls may have changed meanwhile.
             Update u;
-            cfg.persist(u, true);
+            u.set(L"Mode", target.mode);
+            u.set(L"Width", target.size.width);
+            u.set(L"Height", target.size.height);
             u.commit();
             recordDisplay(target);
             return;
         } catch (...) {
-            displayNotice = "File error";
+            // Restore the last known output below.
         }
-    } else
-        displayNotice = "Mode unavailable";
-    cfg.mode = previous.mode;
-    cfg.resolution = previous.size;
-    if (changed && !changeMode(previous)) {
+    }
+    guard.unlock();
+    const bool restored = !changed || changeMode(previous);
+    guard.lock();
+    if (generation == displayGeneration) {
+        cfg.mode = previous.mode;
+        cfg.resolution = previous.size;
+        displayNotice = !restored ? "Retry display mode" : success ? "File error" : "Mode unavailable";
+    }
+    if (restored)
+        recordDisplay(previous);
+    else {
         outputUnknown = true;
         border = false;
         framed = nullptr;
-        displayNotice = "Retry display mode";
-        return;
     }
-    recordDisplay(previous);
 }
 // The stock reset overwrites the requested size with the monitor bounds.
 // Its helper receives the width and height pointers in EDI and EBX.
@@ -74,6 +98,17 @@ static LONG borderlessStyle(LONG style) {
 }
 static LONG borderlessExStyle(LONG ex) {
     return ex & ~(WS_EX_CLIENTEDGE | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME | WS_EX_STATICEDGE);
+}
+// The main device reset writes both styles again before measuring the
+// non-client area. An explicit live mode change manages its own final frame.
+static LONG WINAPI deviceWindowStyle(HWND w, int index, LONG value) {
+    if (border && !changingDisplay && game(0x7cbbd4) == 1) {
+        if (index == GWL_STYLE)
+            value = borderlessStyle(value);
+        else if (index == GWL_EXSTYLE)
+            value = borderlessExStyle(value);
+    }
+    return SetWindowLongA(w, index, value);
 }
 static bool ensureBorderless(HWND w, const RECT &rect) {
     const LONG style = GetWindowLongW(w, GWL_STYLE);
@@ -141,7 +176,10 @@ static bool resizeGame(HWND w, DisplayMode target) {
            GetClientRect(w, &client) && client.right == width && client.bottom == height;
 }
 static void serviceDisplay(HWND w) {
-    if (!displayDue || GetTickCount64() < displayDue || IsIconic(w))
+    if (IsIconic(w))
+        return;
+    unique_lock guard(displayLock, try_to_lock);
+    if (!guard || applyingDisplay || !displayDue || GetTickCount64() < displayDue)
         return;
     auto window = reinterpret_cast<int *>(game(0x142c690));
     if (!window || reinterpret_cast<HWND>(window[1]) != w || window[2] <= 0 || window[3] <= 0 ||
@@ -156,6 +194,7 @@ static void serviceDisplay(HWND w) {
         }
         return;
     }
+    guard.unlock();
     applyDisplay(GetTickCount64(), [w](DisplayMode mode) { return resizeGame(w, mode); });
 }
 #endif

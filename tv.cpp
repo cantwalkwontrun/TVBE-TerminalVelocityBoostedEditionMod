@@ -15,6 +15,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
+#include <cstdlib>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Gaming.Input.h>
+#include <mutex>
+#include "game_addresses.h"
 namespace fs = std::filesystem;
 using namespace std;
 
@@ -24,31 +30,19 @@ static HWND framed;
 static fs::path docs, root, ini;
 static vector<fs::path> slots;
 
-static bool verified() {
-    wchar_t file[MAX_PATH] = {};
-    if (!GetModuleFileNameW(nullptr, file, MAX_PATH))
-        return false;
+#include "storage.h"
+static bool supportedExecutable(const fs::path &file) {
     if (fs::file_size(file) != 4093952)
         return false;
-    vector<unsigned char> b(4093952);
-    if (!ifstream(fs::path(file), ios::binary).read((char *)b.data(), b.size()))
-        return false;
-    unsigned char hash[32];
-    BCRYPT_ALG_HANDLE h{};
-    if (BCryptOpenAlgorithmProvider(&h, BCRYPT_SHA256_ALGORITHM, nullptr, 0))
-        return false;
-    auto ret = BCryptHash(h, nullptr, 0, b.data(), (ULONG)b.size(), hash, 32);
-    BCryptCloseAlgorithmProvider(h, 0);
-    return ret == 0 && !memcmp(hash,
-                               "\x33\xd9\xfc\xf6\x7b\x01\xef\x76\x73\xc7\xe8\x18\x69\x3d\xfc\x20\x7f\x30"
-                               "\x16\x4b\x9e\xa0\x15\x6e\xf5\xff\xf9\xe0\xcb\x8d\x85\x85",
-                               32);
+    return hashBytes(readBytes(file)) ==
+           "33d9fcf67b01ef7673c7e818693dfc207f30164b9ea0156ef5fff9e0cb8d8585";
+}
+static bool verified() {
+    wchar_t file[MAX_PATH]{};
+    DWORD length = GetModuleFileNameW(nullptr, file, MAX_PATH);
+    return length && length < MAX_PATH && supportedExecutable(file);
 }
 
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.Gaming.Input.h>
-#include <mutex>
-#include "storage.h"
 #include "gamepad.h"
 
 #include "input.h"
@@ -84,12 +78,11 @@ static int &game(uintptr_t va) { return *reinterpret_cast<int *>(va); }
 #include "display.h"
 #include "adapter.h"
 #include "live_display.h"
-static void loadSelected() {
+static void loadSelected(const Pad &p = sample(selectedDevice)) {
     if (selectedDevice >= 4) {
         lastXbox = clamp(pref(L"LastPad", -1), -1, 3);
         profile(backupMapping, lastXbox, false);
     }
-    Pad p = sample(selectedDevice);
     int id = resolved(selectedDevice, p);
     profile(padCfg, id, false);
     activeSection = section(id);
@@ -102,13 +95,16 @@ static constexpr array<float, 24> monoMix = {.25f, .25f, .25f, .25f, .25f, .25f,
 static constexpr LONG nativeMix = 0x7c36f8;
 alignas(4) static volatile LONG playbackMix = nativeMix;
 #include "audio.h"
-static void activate(const Preferences &cfg) {
-    InterlockedExchange(&requestedRate, cfg.rate);
-    InterlockedExchange(&playbackMix, cfg.playback == 0 ? LONG(uintptr_t(monoMix.data())) :
-                                      cfg.playback == 1 ? LONG(uintptr_t(stereoMix.data())) : nativeMix);
-    fps = float(cfg.limit);
-    analogue = cfg.pad;
-    pollControllers(analogue);
+static void activate(const Preferences &settings) {
+    InterlockedExchange(&requestedRate, settings.rate);
+    InterlockedExchange(&playbackMix, settings.playback == 0 ? LONG(uintptr_t(monoMix.data())) :
+                                      settings.playback == 1 ? LONG(uintptr_t(stereoMix.data())) : nativeMix);
+    fps = float(settings.limit);
+    analogue = settings.pad;
+    if (analogue)
+        pollControllers(true);
+    else
+        publish({}); // Disable flight input without invalidating the editor's last scan.
     InterlockedExchange(&configured, analogue);
 }
 static void __fastcall frame(void *self, void *, float dt) {
@@ -133,7 +129,7 @@ static void __fastcall frame(void *self, void *, float dt) {
     serviceDisplay(w);
 #endif
     static ULONGLONG checkAt;
-    if (border && !IsIconic(w) && (w != framed || GetTickCount64() >= checkAt)) {
+    if (!applyingDisplay && border && !IsIconic(w) && (w != framed || GetTickCount64() >= checkAt)) {
         checkAt = GetTickCount64() + 750;
         wchar_t title[96] = {};
         GetWindowTextW(w, title, 96);
@@ -178,6 +174,11 @@ static bool change(uintptr_t site, const void *bytes, size_t length) {
         unsafeProtection = true;
     return false;
 }
+#include "raster.h"
+#include "mouse.h"
+#include "mission.h"
+#include "hud.h"
+#include "slots.h"
 #include "patches.h"
 static int __cdecl options() {
     auto stock = reinterpret_cast<int(__cdecl *)()>(0x566060);
@@ -201,7 +202,7 @@ static int __cdecl options() {
             return 0;
         }
         if (GetKeyState(VK_SHIFT) & 0x8000) {
-            if (pref(L"Restore", 0)) {
+            if (restoreRequested()) {
                 try {
                     setpref(L"Restore", 0);
                 } catch (...) {
@@ -213,7 +214,7 @@ static int __cdecl options() {
             return stock();
         }
         try {
-            if (pref(L"Restore", 0)) {
+            if (restoreRequested()) {
                 restoreSettings();
                 MessageBoxW(
                     nullptr,
@@ -241,6 +242,10 @@ static int __cdecl options() {
         } catch (...) {
             backupError = true;
         }
+        // Request system DPI coordinates before creating the game window.
+        // Respect a stronger awareness mode already set by Windows or the user.
+        if (!IsProcessDPIAware())
+            SetProcessDPIAware();
         primary.detect();
         int adapter = primaryAdapter();
         if (adapter < 0) {
@@ -253,7 +258,7 @@ static int __cdecl options() {
         cfg = Preferences::load();
         selectedDevice = clamp(pref(L"Device", 0), 0, 20) - 1;
         loadSelected();
-        auto patches = plan(cfg.mode != 1);
+        auto patches = plan(cfg.mode);
         if (!patches.valid()) {
             MessageBoxW(nullptr, L"Game code differs from the expected build. TVBE disabled.", L"TVBE",
                         MB_OK);
@@ -297,7 +302,7 @@ static int __cdecl options() {
         return stock();
     }
 }
-BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
 
         auto base = (BYTE *)GetModuleHandleW(nullptr);
